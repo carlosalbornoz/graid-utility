@@ -1037,6 +1037,7 @@ final class DiskWatcher {
             }
             return nil   // approve
         }, ctx)
-        DASessionScheduleWithRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+        // Common modes so disk events and eject approvals don't stall behind modal alerts or save panels.
+        DASessionScheduleWithRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
     }
 }

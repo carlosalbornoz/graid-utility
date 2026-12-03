@@ -18,9 +18,10 @@ enum DiskOps {
         }
         init(session: DASession) {
             self.session = session
-            DASessionScheduleWithRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+            // Common modes so callbacks still arrive while a modal alert or save panel is open.
+            DASessionScheduleWithRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         }
-        deinit { DASessionUnscheduleFromRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) }
+        deinit { DASessionUnscheduleFromRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) }
     }
 
     /// Operations waiting on DiskArbitration, keyed by the integer passed as the callback context.
