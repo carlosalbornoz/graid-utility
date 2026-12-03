@@ -343,15 +343,18 @@ func cmdUnlockDaemon(uidString: String?) throws {
     func pass(_ reason: String) {
         // Any candidate we can't open with EPERM means this daemon lacks Full Disk Access.
         let candidates = candidateDisks()
+        misses = misses.filter { m in candidates.contains { $0.bsdName == m.key } }   // forget unplugged disks
+        let skip = Set(misses.filter { $0.value >= probeLimit }.keys)
+        let toProbe = candidates.filter { !skip.contains($0.bsdName) }
         var blocked: [String] = []
-        for c in candidates {
+        for c in toProbe {
             let fd = open(c.rawPath, O_RDONLY)
             if fd >= 0 { close(fd) } else if errno == EPERM { blocked.append(c.bsdName) }
         }
         lastNeedsFDA = !blocked.isEmpty
-        let unlocked = blocked.isEmpty ? grantAccess(uid: uid, anyProtocol: false).map { $0.candidate.bsdName } : []
+        let unlocked = blocked.isEmpty ? grantAccess(uid: uid, anyProtocol: false, skipping: skip).map { $0.candidate.bsdName } : []
         if blocked.isEmpty {
-            for c in candidates {
+            for c in toProbe {
                 if unlocked.contains(c.bsdName) { misses[c.bsdName] = nil } else { misses[c.bsdName, default: 0] += 1 }
             }
         }
@@ -394,6 +397,16 @@ func cmdUnlockDaemon(uidString: String?) throws {
         let bsd = DADiskGetBSDName(disk).map { String(cString: $0) }
         (Unmanaged<AnyObject>.fromOpaque(ctx!).takeUnretainedValue() as! (String?) -> Void)(bsd)
     }, box.toOpaque())
+    let onDisappear: (String?) -> Void = { bsd in
+        // Reset miss count on disappear so a G-RAID that missed 4 passes while spinning up
+        // gets fresh attempts as soon as it reconnects.
+        if let bsd { misses[bsd] = nil }
+    }
+    let disappearBox = Unmanaged.passRetained(onDisappear as AnyObject)
+    DARegisterDiskDisappearedCallback(session, nil, { disk, ctx in
+        let bsd = DADiskGetBSDName(disk).map { String(cString: $0) }
+        (Unmanaged<AnyObject>.fromOpaque(ctx!).takeUnretainedValue() as! (String?) -> Void)(bsd)
+    }, disappearBox.toOpaque())
     DASessionScheduleWithRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
     Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in passIfNeeded("periodic") }
     RunLoop.main.run()

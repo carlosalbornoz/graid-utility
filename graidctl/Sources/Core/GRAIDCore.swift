@@ -925,9 +925,9 @@ struct Found {
 
 /// Probe external SATA whole disks (the G-RAID shows up as AHCI/SATA over Thunderbolt).
 /// Probing only reads sectors; on a non-G-RAID disk the ack signature simply never appears.
-func discover(anyProtocol: Bool, verbose: Bool) -> [Found] {
+func discover(anyProtocol: Bool, verbose: Bool, skipping: Set<String> = []) -> [Found] {
     var found: [Found] = []
-    for c in candidateDisks(anyProtocol: anyProtocol) {
+    for c in candidateDisks(anyProtocol: anyProtocol) where !skipping.contains(c.bsdName) {
         guard let dev = try? Device(path: c.rawPath) else { continue }
         dev.verbose = verbose
         guard let id = try? dev.execute(.identify), id.ok else { continue }
@@ -1606,8 +1606,8 @@ func candidateDisks(anyProtocol: Bool = false) -> [Candidate] {
 /// Run as root: identify G-RAID disks and make only their raw nodes readable by `uid`
 /// (owner read-only, so no other account can read them and nobody can write through them).
 /// devfs resets this when the disk reconnects.
-func grantAccess(uid: uid_t, anyProtocol: Bool) -> [Found] {
-    let found = discover(anyProtocol: anyProtocol, verbose: false)
+func grantAccess(uid: uid_t, anyProtocol: Bool, skipping: Set<String> = []) -> [Found] {
+    let found = discover(anyProtocol: anyProtocol, verbose: false, skipping: skipping)
     for f in found {
         chown(f.candidate.rawPath, uid, gid_t(5)) // group operator, as devfs creates it
         chmod(f.candidate.rawPath, 0o400)
