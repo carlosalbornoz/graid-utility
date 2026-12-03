@@ -19,6 +19,7 @@ the same way the original app does: by reading specific sectors in a specific or
 build/graidctl selftest     # checks of the protocol, the logic on top of it, the command line and the event log
 tests/fake_device.sh        # end-to-end: the built graidctl against a fake image and the simulator
 tests/render_previews.sh    # renders the app's screens with sample data → build/previews/
+tests/erase_disk_image.sh   # end-to-end: volume creation on a throwaway 64 MB disk image (APFS and JHFS+)
 ```
 
 Building needs only the Command Line Tools (`xcode-select --install`). Xcode isn't required.
@@ -78,8 +79,13 @@ system symbols. The enclosure picture and app icon are G-Technology's, added loc
      "8.00 TB in one volume") and a picture of where a file's blocks land on the two disks;
      picking a mode plays the blocks landing in write order (skipped with Reduce Motion).
   2. Review: how much data on the volume will be erased, the new layout and the disks.
-     Type `ERASE`, then click the red **Erase and Set Up …** button. Afterwards the app
-     offers to open Disk Utility to create the new volume.
+     Confirm that your files are backed up, choose whether to **Create a volume when it
+     reconnects** (on by default: volume name prefilled from the array name, APFS, Mac OS
+     Extended or exFAT on GPT; Individual mode creates `<name> 1` and `<name> 2`), then
+     click the red **Erase and Switch** button. With volume creation on, the app waits for
+     the G-RAID to reconnect (cancellable), creates the volume(s) itself, logs a History
+     event and offers **Reveal in Finder**; with it off (or if cancelled), it points you to
+     Disk Utility.
 
   The button is unavailable while a rebuild or verify is running.
 
@@ -149,12 +155,13 @@ sudo graidctl firmware-dump        # read-only backup of the controller firmware
 | `Sources/Core/GRAIDCore.swift` | Protocol, parsing, discovery, mode change (shared) |
 | `Sources/Core/Simulator.swift` | Model registry and the controller simulator (replies captured from a real unit) |
 | `Sources/Core/Events.swift` | Snapshot diff, units missing from a scan, event log |
+| `Sources/Core/VolumeSetup.swift` | Post-mode-change volume formats, `diskutil eraseDisk` jobs, reconnect unit matcher |
 | `Sources/CLI/main.swift` | `graidctl` commands |
 | `Sources/CLI/Arguments.swift` | `graidctl` command-line parsing |
 | `Sources/CLI/SelfTest.swift` | `graidctl selftest` (not part of the app binary) |
-| `Sources/App/` | SwiftUI app: `AppMain.swift` (scenes), `Model.swift`, `GRAIDApp.swift` (main window), `MonitorViews.swift` (Settings, menu bar, history), `Services.swift` (unlock service, login item, notifications), `ReplaceDrive.swift` (Replace a Drive guide) |
+| `Sources/App/` | SwiftUI app: `AppMain.swift` (scenes), `Model.swift`, `GRAIDApp.swift` (main window and mode-change sheet), `VolumeCreate.swift` (reconnect wait and volume creation), `MonitorViews.swift` (Settings, menu bar, history), `Services.swift` (unlock service, login item, notifications), `ReplaceDrive.swift` (Replace a Drive guide) |
 | `Resources/` | Icon and images copied from the original Configurator |
-| `tests/` | End-to-end test (fake image and simulator) and the preview renderer (`tests/preview/RenderPreviews.swift`: sample units for every drive state) |
+| `tests/` | End-to-end tests (fake image and simulator; throwaway disk-image volume creation) and the preview renderer (`tests/preview/RenderPreviews.swift`: sample units for every drive state) |
 | `PROTOCOL.md`, `FIRMWARE.md` | Host protocol; controller firmware findings (from the dump in `../firmware/`) |
 
 The views use `@StateObject` instead of `@State`, because the Command Line Tools ship

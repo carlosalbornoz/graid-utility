@@ -324,7 +324,7 @@ Mocked up first (`mockups/LiquidGlassMock.swift`, `mockups/render_mock.sh`), the
   "My files are backed up somewhere else" checkbox; the button names the amount
   ("Erase 718 GB and Switch"). Mockups: `mockups/BannerEraseOptions.swift`.
 
-## Phase 3: create the volume after a mode change (item 7) — planned 2026-11-13 after the first real mode change
+## Phase 3: create the volume after a mode change (item 7) — built 2026-12-03 (self-tested and rendered; not yet seen on hardware)
 
 The first real mode change (2026-11-13) hit both gaps this phase closes:
 
@@ -334,39 +334,44 @@ The first real mode change (2026-11-13) hit both gaps this phase closes:
   accepted (`sentOpcode` discriminator, self-tested with a simulator fault that detaches the disk
   the moment the command is accepted). Covers app mode change, app Rebuild, and both CLI forms.
 - The reconnected array is a blank disk, so macOS pops its "disk not initialized" prompt and the
-  done notice sends the user to Disk Utility by hand. The plan below builds the in-app setup.
+  done notice sends the user to Disk Utility by hand. In-app setup built 2026-12-03
+  (`Sources/Core/VolumeSetup.swift`, `Sources/App/VolumeCreate.swift`, `ChangeModeSheet`,
+  `DiskOps.asAdmin`):
 
-Design:
+What is built:
 - **Sheet.** In the confirm step (after the backup checkbox), a "Create a volume when it
-  reconnects" card, **on by default** (the user asked to opt out, not in): volume name prefilled
-  with the array name (same character rules as `modeChangeProblem`), format picker APFS
-  (default) / Mac OS Extended / exFAT, GPT always. Off = today's behaviour, and the done notice
-  then warns that macOS may show its initialize prompt (Ignore keeps the disk blank).
+  reconnects" card, **on by default** and never persisted across sheets: volume name prefilled
+  from the array name (same character rules as `modeChangeProblem`, plus non-empty), format
+  picker APFS (default) / Mac OS Extended / exFAT, GPT always. In Individual mode the caption
+  names `<name> 1` and `<name> 2`. Off = manual setup in Disk Utility, and the done notice warns
+  that macOS may show its initialize prompt (Ignore keeps the disk blank). Previews:
+  `change-step2-volume`, `change-step2-volume-individual`.
 - **Wait for the reconnect.** After `.accepted` (including the reset-beats-reply path), keep
-  `isWorking` in a cancellable "Waiting for the G-RAID to reconnect (about 30 seconds)…" state
-  (feature idea 5) and watch scans for the unit, matched by unique ID (stable across mode
-  changes per the firmware review; one older note says unverified — so if the ID changed, fall
-  back to the single new unit that appeared in the window, and only proceed when exactly one
-  candidate exists, so a second enclosure can never be picked).
-- **Partition.** One whole disk for RAID 0/1, two for Individual: per disk run
+  `isWorking` in a cancellable "Waiting for the G-RAID to reconnect…" state (`NoticeBar` Cancel
+  and dismiss both cancel the wait) and poll off-main scans every 2 s for up to 90 s, matching
+  by unique ID (`matchReconnectUnit`) with a single-new-unit fallback if the ID ever changes so a
+  second enclosure can never be picked. `.noAck` keeps the existing manual behaviour.
+- **Partition.** One whole disk for RAID 0/1, two for Individual: `volumeJobs` builds
   `diskutil eraseDisk <APFS|JHFS+|ExFAT> <name> GPT diskN`, named "<name> 1" / "<name> 2" in
-  Individual mode. Try as the user first; on a permissions error fall back to the existing
-  admin path (`DiskOps.asAdmin`, one password prompt), like unmount does.
+  Individual mode. `runPartitionJob` tries as the current user first (120 s timeout, no shell,
+  whole-disk guard); on a permissions error it falls back once to `DiskOps.asAdmin` (one
+  password prompt for all remaining jobs, bash-quoted volume name, allowlisted format and whole
+  disk).
 - **The macOS prompt can't be suppressed** (it is Disk Utility's DiskArbitration blank-disk
-  prompt; no third-party API). Partitioning within seconds of the disk appearing either beats
-  it or outlives it: clicking Initialize then just opens Disk Utility on a disk already being
-  erased. Mention the possible prompt in the sheet's fine print so it isn't a surprise.
-- **Outcome.** Green notice "Switched to <mode> and created <name>" with Reveal in Finder, and a
-  config event in history. If no disk appears within 90 s (the Starting-up threshold): amber
-  notice pointing at Disk Utility, no retry loop.
-- **Safety.** The setup plan lives in memory, tied to the accepted change: quitting the app or
-  cancelling the wait never formats anything, and `eraseDisk` only ever runs on whole disks
-  belonging to the just-matched unit that this app reset seconds before. No general format
-  affordance anywhere else.
-- Can only be confirmed with a real mode change, so test with spare disks in the enclosure
-  first; the pure parts (plan builder: disk count, names, fs → args, unit matcher, the
-  one-candidate guard) get self-tests, and the diskutil call is checked on a throwaway disk
-  image first (as the read-only mount checks were).
+  prompt; no third-party API). The sheet's fine print explains it so it isn't a surprise.
+- **Outcome.** Green notice "Switched to <mode> and created <name>" with **Reveal in Finder**
+  (found via `partitions(onWholeDisk:)`), and a `Volume created` config event in history. If no
+  disk appears within 90 s or creation fails: amber notice pointing at Disk Utility, no retry
+  loop.
+- **Safety.** The setup plan lives only in memory, tied to the accepted change: quitting the app
+  or cancelling the wait never starts a job (checked before the first job and between jobs), and
+  `eraseDisk` only ever runs on whole disks belonging to the matched unit. No CLI format
+  affordance and no general format affordance anywhere else.
+- **Verified offline 2026-12-03:** `graidctl selftest` covers `volumeNameProblem`, `volumeJobs`
+  and `matchReconnectUnit`; `tests/render_previews.sh` renders the new sheet states;
+  `tests/erase_disk_image.sh` exercises `volumeJobs`, `runPartitionJob`, `findCreatedVolumeURLs`
+  and the guardrails end-to-end on a 64 MB throwaway disk image (APFS and JHFS+).
+- **Remaining:** confirm end-to-end on real hardware with spare disks in the enclosure.
 
 ## Phase 4: firmware backup and sensor probe (items 10–11)
 
