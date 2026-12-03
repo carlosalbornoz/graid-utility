@@ -75,6 +75,40 @@ enum DiskOps {
                          prompt: "G-RAID Utility needs an administrator password to \(verb) the \(name) partition.")
     }
 
+    private nonisolated static let allowedEraseFormats: Set<String> = ["APFS", "JHFS+", "ExFAT"]
+
+    /// Single-quote escape for bash: Admin.run only AppleScript-escapes the script file path.
+    private nonisolated static func bashQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Validates one `eraseDisk` job and formats its command line for `Admin.run`.
+    /// Only accepts `diskutil eraseDisk <APFS|JHFS+|ExFAT> <name> GPT <diskN>` for a whole disk.
+    nonisolated static func eraseCommand(for job: PartitionJob) -> String? {
+        guard job.arguments.count == 5,
+              job.arguments[0] == "eraseDisk",
+              allowedEraseFormats.contains(job.arguments[1]),
+              !job.arguments[2].isEmpty,
+              !job.arguments[2].contains("\0"),
+              job.arguments[3] == "GPT",
+              job.arguments[4] == job.disk,
+              isWholeDiskName(job.disk) else { return nil }
+        return "/usr/sbin/diskutil eraseDisk \(job.arguments[1]) \(bashQuote(job.arguments[2])) GPT \(job.disk)"
+    }
+
+    /// Run one or more `eraseDisk` jobs as root with one administrator password prompt.
+    /// Blocks: call off the main thread.
+    nonisolated static func asAdmin(_ verb: String, eraseJobs jobs: [PartitionJob]) -> String? {
+        guard verb == "eraseDisk", !jobs.isEmpty else { return "invalid erase request" }
+        var lines = ["set -e"]
+        for job in jobs {
+            guard let command = eraseCommand(for: job) else { return "invalid disk or format" }
+            lines.append(command)
+        }
+        return Admin.run(lines.joined(separator: "\n"),
+                         prompt: "G-RAID Utility needs an administrator password to create the volume on the reconnected G-RAID.")
+    }
+
     /// How long to wait for macOS to answer a mount, unmount or eject. Generous: a mount can
     /// include a file system check, and an unmount waits for apps to let go.
     static let timeLimit: TimeInterval = 120

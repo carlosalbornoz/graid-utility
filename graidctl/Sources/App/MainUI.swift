@@ -151,8 +151,8 @@ struct ContentView: View {
             }
             if let notice = model.message {
                 NoticeBar(notice: notice,
-                          action: model.suggestDiskUtility ? ("Open Disk Utility", { openDiskUtility() }) : nil,
-                          dismiss: { model.message = nil; model.suggestDiskUtility = false })
+                          action: noticeAction,
+                          dismiss: dismissNotice)
                 Divider()
             }
             Group {
@@ -197,6 +197,32 @@ struct ContentView: View {
         .sheet(isPresented: Binding(get: { model.speedTest != nil }, set: { if !$0 { model.speedTest = nil } })) {
             if let test = model.speedTest { SpeedTestSheet(test: test) { model.speedTest = nil } }
         }
+    }
+
+    /// Action button for the notice bar: cancelling a reconnect wait takes precedence over
+    /// revealing created volumes, which takes precedence over opening Disk Utility.
+    private var noticeAction: (String, () -> Void)? {
+        if model.waitingForReconnect {
+            return ("Cancel", { model.cancelWait() })
+        }
+        if !model.revealVolumeURLs.isEmpty {
+            let urls = model.revealVolumeURLs
+            return ("Reveal in Finder", { NSWorkspace.shared.activateFileViewerSelecting(urls) })
+        }
+        if model.suggestDiskUtility {
+            return ("Open Disk Utility", { openDiskUtility() })
+        }
+        return nil
+    }
+
+    private func dismissNotice() {
+        if model.waitingForReconnect {
+            model.cancelWait()
+            return
+        }
+        model.message = nil
+        model.suggestDiskUtility = false
+        model.revealVolumeURLs = []
     }
 
     /// The connection while a G-RAID is shown; otherwise what the app is doing.
@@ -512,8 +538,8 @@ struct ArrayTab: View {
 
         }
         .sheet(isPresented: $sheet.open) {
-            ChangeModeSheet(unit: unit, preview: sheet.choice.map { (1, $0, false, true, .apfs) }) { mode, name, _ in
-                if model.changeMode(unit: unit, mode: mode, name: name) { sheet.open = false }
+            ChangeModeSheet(unit: unit, preview: sheet.choice.map { (1, $0, false, true, .apfs) }) { mode, name, volume in
+                if model.changeMode(unit: unit, mode: mode, name: name, volume: volume) { sheet.open = false }
             } cancel: { sheet.open = false }
             // A new unit means a new sheet: nothing confirmed for the old one carries over.
             .id(unit.id)
