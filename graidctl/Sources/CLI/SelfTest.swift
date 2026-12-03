@@ -288,11 +288,27 @@ func selfTest() -> Bool {
     check("name: forbidden characters rejected for RAID", modeChangeProblem(mode: .raid1, name: "My,Array", disks: twoOnline) != nil)
     check("name: plain name accepted", modeChangeProblem(mode: .raid0, name: "Studio-01", disks: twoOnline) == nil)
     check("name: ignored for Individual", modeChangeProblem(mode: .individual, name: "a$b", disks: twoOnline) == nil)
-    check("volume: empty name rejected", volumeNameProblem("") != nil && volumeNameProblem("   ") != nil)
-    check("volume: forbidden characters rejected", volumeNameProblem("a,b") != nil)
-    check("volume: 16 ASCII characters rejected", volumeNameProblem("1234567890123456") != nil)
-    check("volume: non-ASCII rejected", volumeNameProblem("Café") != nil)
-    check("volume: plain names accepted", volumeNameProblem("Studio-01") == nil && volumeNameProblem("G-RAID") == nil)
+    check("volume: empty name rejected", volumeNameProblem("", mode: .raid1, format: .apfs) != nil && volumeNameProblem("   ", mode: .raid1, format: .exfat) != nil)
+    check("volume: forbidden characters rejected", volumeNameProblem("a,b", mode: .raid1, format: .apfs) != nil && volumeNameProblem("a,b", mode: .raid1, format: .exfat) != nil)
+    check("volume: 16 ASCII characters rejected", volumeNameProblem("1234567890123456", mode: .raid1, format: .apfs) != nil)
+    check("volume: non-ASCII rejected", volumeNameProblem("Café", mode: .raid1, format: .apfs) != nil && volumeNameProblem("Café", mode: .raid1, format: .exfat) != nil)
+    check("volume: plain names accepted", volumeNameProblem("Studio-01", mode: .raid1, format: .apfs) == nil && volumeNameProblem("G-RAID", mode: .raid1, format: .exfat) == nil)
+    check("volume: exFAT 15-character RAID name rejected",
+          volumeNameProblem("123456789012345", mode: .raid1, format: .exfat) != nil
+          && volumeNameProblem("123456789012345", mode: .raid0, format: .exfat) != nil)
+    check("volume: exFAT 11-character RAID name accepted",
+          volumeNameProblem("12345678901", mode: .raid1, format: .exfat) == nil
+          && volumeNameProblem("12345678901", mode: .raid0, format: .exfat) == nil)
+    check("volume: exFAT 9-character base in Individual accepted",
+          "Nine char".utf8.count == 9 && volumeNameProblem("Nine char", mode: .individual, format: .exfat) == nil)
+    check("volume: exFAT 10-character base in Individual rejected",
+          "Ten chars1".utf8.count == 10 && volumeNameProblem("Ten chars1", mode: .individual, format: .exfat) != nil)
+    check("volume: APFS 15-character name accepted",
+          volumeNameProblem("123456789012345", mode: .raid1, format: .apfs) == nil
+          && volumeNameProblem("123456789012345", mode: .individual, format: .apfs) == nil)
+    check("volume: Mac OS Extended 15-character name accepted",
+          volumeNameProblem("123456789012345", mode: .raid1, format: .macosExtended) == nil
+          && volumeNameProblem("123456789012345", mode: .individual, format: .macosExtended) == nil)
     let r0Jobs = volumeJobs(mode: .raid0, name: "Studio", format: .apfs, disks: ["disk7"])
     let r1Jobs = volumeJobs(mode: .raid1, name: "Studio", format: .apfs, disks: ["disk7"])
     check("volume: RAID 0 and RAID 1 build one APFS eraseDisk job",

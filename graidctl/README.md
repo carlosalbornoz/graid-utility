@@ -19,7 +19,7 @@ the same way the original app does: by reading specific sectors in a specific or
 build/graidctl selftest     # checks of the protocol, the logic on top of it, the command line and the event log
 tests/fake_device.sh        # end-to-end: the built graidctl against a fake image and the simulator
 tests/render_previews.sh    # renders the app's screens with sample data → build/previews/
-tests/erase_disk_image.sh   # end-to-end: volume creation on a throwaway 64 MB disk image (APFS and JHFS+)
+tests/erase_disk_image.sh   # end-to-end: volume creation on a throwaway 64 MB disk image (APFS, JHFS+ and exFAT)
 ```
 
 Building needs only the Command Line Tools (`xcode-select --install`). Xcode isn't required.

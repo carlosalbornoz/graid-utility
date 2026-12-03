@@ -341,7 +341,8 @@ The first real mode change (2026-11-13) hit both gaps this phase closes:
 What is built:
 - **Sheet.** In the confirm step (after the backup checkbox), a "Create a volume when it
   reconnects" card, **on by default** and never persisted across sheets: volume name prefilled
-  from the array name (same character rules as `modeChangeProblem`, plus non-empty), format
+  from the array name (same character rules as `modeChangeProblem`, plus non-empty; exFAT labels
+  are capped at 11 characters, so 9 for the base name in Individual mode), format
   picker APFS (default) / Mac OS Extended / exFAT, GPT always. In Individual mode the caption
   names `<name> 1` and `<name> 2`. Off = manual setup in Disk Utility, and the done notice warns
   that macOS may show its initialize prompt (Ignore keeps the disk blank). Previews:
@@ -370,7 +371,7 @@ What is built:
 - **Verified offline 2026-12-03:** `graidctl selftest` covers `volumeNameProblem`, `volumeJobs`
   and `matchReconnectUnit`; `tests/render_previews.sh` renders the new sheet states;
   `tests/erase_disk_image.sh` exercises `volumeJobs`, `runPartitionJob`, `findCreatedVolumeURLs`
-  and the guardrails end-to-end on a 64 MB throwaway disk image (APFS and JHFS+).
+  and the guardrails end-to-end on a 64 MB throwaway disk image (APFS, JHFS+ and exFAT).
 - **Remaining:** confirm end-to-end on real hardware with spare disks in the enclosure.
 
 ## Phase 4: firmware backup and sensor probe (items 10–11)

@@ -889,6 +889,9 @@ final class AppModel: ObservableObject {
                 let (caps, _, disks) = try fetchAll(dev)
                 if let problem = controllerProblem(caps: caps, expectedID: unit.id) { throw ToolError(problem) }
                 if let problem = modeChangeProblem(mode: mode, name: name, disks: disks) { throw ToolError(problem) }
+                if let volume, let problem = volumeNameProblem(volume.name, mode: mode, format: volume.format) {
+                    throw ToolError(problem)
+                }
                 let payload = modeChangePayload(mode: mode, name: name, disks: disks)
                 switch try performModeChange(dev: dev, bsdNames: unit.bsdNames, payload: payload) {
                 case .accepted:

@@ -343,7 +343,7 @@ struct ChangeModeSheet: View {
     }
 
     private var volumeProblem: String? {
-        form.createVolume ? volumeNameProblem(form.volumeName) : nil
+        form.createVolume ? volumeNameProblem(form.volumeName, mode: form.choice ?? .raid1, format: form.format) : nil
     }
 
     private func finalStep(mode: TargetMode) -> String {
@@ -384,7 +384,7 @@ struct ChangeModeSheet: View {
                                     .font(.caption).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             } else {
-                                Text("Shown in Finder, up to 15 ASCII characters.")
+                                Text("Shown in Finder, up to \(volumeNameMaxLength(mode: mode, format: form.format)) ASCII characters.")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }

@@ -33,7 +33,7 @@ struct EraseImageCheck {
             fputs("unknown format: \(formatArg)\n", stderr)
             exit(2)
         }
-        if let problem = volumeNameProblem(volumeName) {
+        if let problem = volumeNameProblem(volumeName, mode: .raid1, format: format) {
             fputs("invalid volume name: \(problem)\n", stderr)
             exit(2)
         }

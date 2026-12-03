@@ -124,6 +124,25 @@ else
   fail "jhfs+: runPartitionJob ($hfs_out)"
 fi
 
+# 4c. Pass 3: exFAT (11-character name) via volumeJobs + runPartitionJob.
+exfat_name="GRAID-EXF-T"
+if exfat_out=$("$bin" "$disk" exfat "$exfat_name" 2>&1); then
+  pass "exfat: runPartitionJob succeeded on $disk"
+  exfat_url=$(printf '%s\n' "$exfat_out" | sed -n 's/^MOUNT_URL=//p')
+  if [ -n "$exfat_url" ]; then
+    pass "exfat: findCreatedVolumeURLs found $exfat_url"
+    info_out=$(diskutil info "$exfat_url" 2>&1)
+    has "exfat: diskutil info volume name" "$exfat_name" "$info_out"
+    has "exfat: diskutil info filesystem" "ExFAT" "$info_out"
+    mount_out=$(mount 2>&1)
+    has "exfat: mounted volume present" " on $exfat_url " "$mount_out"
+  else
+    fail "exfat: missing MOUNT_URL ($exfat_out)"
+  fi
+else
+  fail "exfat: runPartitionJob ($exfat_out)"
+fi
+
 # 5. Detach cleanly before trap removes the temporary directory.
 if hdiutil detach "/dev/$disk" >/dev/null 2>&1; then
   pass "detach $disk"

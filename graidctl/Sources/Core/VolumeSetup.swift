@@ -65,14 +65,40 @@ func volumeJobs(mode: TargetMode, name: String, format: VolumeFormat, disks: [St
     }
 }
 
-/// Same character rules as modeChangeProblem's array name (<=15 ASCII bytes, no
-/// forbiddenNameCharacters), plus non-empty. Returns nil when acceptable.
-func volumeNameProblem(_ name: String) -> String? {
+/// Maximum ASCII length of the base volume name for a mode and format.
+/// APFS and Mac OS Extended follow the 15-byte array name limit; exFAT labels are capped at
+/// 11 characters, so Individual mode leaves room for the " 1" / " 2" suffix (at most 9).
+func volumeNameMaxLength(mode: TargetMode, format: VolumeFormat) -> Int {
+    switch format {
+    case .apfs, .macosExtended: return 15
+    case .exfat: return mode == .individual ? 9 : 11
+    }
+}
+
+/// Same character rules as modeChangeProblem's array name (ASCII, no forbiddenNameCharacters),
+/// plus non-empty and format/mode length limits: up to 15 ASCII bytes for APFS / Mac OS Extended;
+/// for exFAT, every final volume name ("<base>" in RAID 0/1, "<base> 1" / "<base> 2" in Individual)
+/// must be at most 11 characters. Returns nil when acceptable.
+func volumeNameProblem(_ name: String, mode: TargetMode, format: VolumeFormat) -> String? {
     if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         return "Enter a volume name."
     }
-    if name.utf8.count > 15 || !name.allSatisfy({ $0.isASCII }) {
-        return "The volume name must be at most 15 ASCII characters."
+    if !name.allSatisfy({ $0.isASCII }) {
+        return "The volume name must use ASCII characters only."
+    }
+    switch format {
+    case .apfs, .macosExtended:
+        if name.utf8.count > 15 {
+            return "The volume name must be at most 15 ASCII characters."
+        }
+    case .exfat:
+        let finalNames = mode == .individual ? ["\(name) 1", "\(name) 2"] : [name]
+        if finalNames.contains(where: { $0.utf8.count > 11 }) {
+            if mode == .individual {
+                return "With the “ 1” and “ 2” suffixes, exFAT names can be at most 9 characters."
+            }
+            return "exFAT volume names can be at most 11 characters."
+        }
     }
     if let bad = name.first(where: { forbiddenNameCharacters.contains($0) }) {
         return "The volume name can't contain \(bad). Avoid these characters: \(String(forbiddenNameCharacters))"
