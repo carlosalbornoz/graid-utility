@@ -541,6 +541,7 @@ struct ArrayTab: View {
             ChangeModeSheet(unit: unit, preview: sheet.choice.map { (1, $0, false, true, .apfs) }) { mode, name, volume in
                 if model.changeMode(unit: unit, mode: mode, name: name, volume: volume) { sheet.open = false }
             } cancel: { sheet.open = false }
+            .environmentObject(model)
             // A new unit means a new sheet: nothing confirmed for the old one carries over.
             .id(unit.id)
         }
@@ -587,15 +588,7 @@ struct ArrayTab: View {
         }
     }
 
-    private var blocker: String? {
-        if !unit.model.canChangeMode { return "Mode changes are turned off for this unrecognised model." }
-        if unit.isBusy {
-            if let b = unit.replaceStep?.bay { return "You can change the RAID mode once the copy onto Bay \(b + 1) finishes." }
-            return "You can change the RAID mode once the G-RAID finishes what it's doing (\(unit.statusText.lowercased()))."
-        }
-        if unit.disks.presentPorts.isEmpty { return "Insert disks to set up the array." }
-        return nil
-    }
+    private var blocker: String? { unit.modeChangeBlocker }
 }
 
 enum BlockFill { case filled(Color), outline(Color), none }

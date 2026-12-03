@@ -12,12 +12,25 @@ struct ReplaceDriveSheet: View {
     var previewRate: Double? = nil
     let close: () -> Void
 
+    /// What a manual rebuild confirmation actually confirmed; the Erase button stays enabled only
+    /// while the live unit still matches every field.
+    struct RebuildTarget: Equatable {
+        let unitID: String
+        let step: ReplaceStep
+        let keepSerial: String
+        let eraseSerial: String
+    }
+
+    struct RebuildConfirmation: Equatable {
+        let target: RebuildTarget
+        var checkedFiles = false
+    }
+
     final class Memory: ObservableObject {
         @Published var bay: Int?
         @Published var hadRemove = false
         @Published var sawCopy = false
-        @Published var confirmingRebuild = false
-        @Published var checkedFiles = false
+        @Published var rebuildConfirmation: RebuildConfirmation?
     }
     @StateObject private var memory = Memory()
 
@@ -25,6 +38,12 @@ struct ReplaceDriveSheet: View {
 
     private var unit: Unit? { previewUnit ?? model.units.first { $0.id == unitID } }
     private var step: ReplaceStep? { unit?.replaceStep }
+    private var liveRebuildTarget: RebuildTarget? {
+        guard let unit, let step,
+              let keep = unit.disks.presentPorts.first(where: { $0.index == source }),
+              let erase = unit.disks.presentPorts.first(where: { $0.index == target }) else { return nil }
+        return RebuildTarget(unitID: unit.id, step: step, keepSerial: keep.serial, eraseSerial: erase.serial)
+    }
     private var phase: Phase {
         switch step {
         case .remove?: return .remove
@@ -85,9 +104,17 @@ struct ReplaceDriveSheet: View {
         .frame(width: 500)
         .onAppear(perform: remember)
         .onChange(of: step) { _ in remember() }
+        .onChange(of: liveRebuildTarget) { live in
+            if let c = memory.rebuildConfirmation, c.target != live {
+                memory.rebuildConfirmation = nil
+            }
+        }
     }
 
     private func remember() {
+        if let c = memory.rebuildConfirmation, c.target != liveRebuildTarget {
+            memory.rebuildConfirmation = nil
+        }
         guard let step else { return }
         if memory.bay == nil { memory.bay = step.bay }
         if case .remove = step { memory.hadRemove = true }
@@ -196,9 +223,15 @@ struct ReplaceDriveSheet: View {
         let keep = unit?.disks.presentPorts.first { $0.index == source }
         let erase = unit?.disks.presentPorts.first { $0.index == target }
         let swapped = model.memberSwapSince(unit: unitID)
-        if !memory.confirmingRebuild {
-            Button("Rebuild…") { memory.confirmingRebuild = true; memory.checkedFiles = false }
-                .disabled(model.isWorking || unit.flatMap { rebuildProblem(caps: $0.caps, raid: $0.raid, disks: $0.disks, source: source) } != nil)
+        let live = liveRebuildTarget
+        let confirmation = memory.rebuildConfirmation
+        let matchesLive = confirmation != nil && confirmation?.target == live
+        let problem = unit.flatMap { rebuildProblem(caps: $0.caps, raid: $0.raid, disks: $0.disks, source: source) }
+        if confirmation == nil {
+            Button("Rebuild…") {
+                if let live { memory.rebuildConfirmation = RebuildConfirmation(target: live) }
+            }
+            .disabled(model.isWorking || live == nil || problem != nil)
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 if let swapped {
@@ -218,19 +251,22 @@ struct ReplaceDriveSheet: View {
                     }
                 }
                 .font(.callout)
-                Toggle(isOn: $memory.checkedFiles) {
+                Toggle(isOn: Binding(
+                    get: { memory.rebuildConfirmation?.checkedFiles ?? false },
+                    set: { memory.rebuildConfirmation?.checkedFiles = $0 }
+                )) {
                     Text("The files on the G-RAID now are the ones I want to keep")
                 }
                 .toggleStyle(.checkbox)
                 HStack {
-                    Button("Cancel") { memory.confirmingRebuild = false }
+                    Button("Cancel") { memory.rebuildConfirmation = nil }
                     Spacer()
                     Button("Erase Bay \(target + 1) and Copy") {
-                        if let u = unit { model.rebuild(unit: u, source: source) }
-                        memory.confirmingRebuild = false
+                        if matchesLive, let u = unit { model.rebuild(unit: u, source: source) }
+                        memory.rebuildConfirmation = nil
                     }
                     .buttonStyle(.borderedProminent).tint(.red)
-                    .disabled(!memory.checkedFiles || model.isWorking)
+                    .disabled(!(confirmation?.checkedFiles ?? false) || !matchesLive || model.isWorking || problem != nil)
                 }
             }
             .padding(12)

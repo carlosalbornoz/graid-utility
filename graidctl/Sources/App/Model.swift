@@ -114,6 +114,17 @@ struct Unit: Identifiable {
     var isBusy: Bool { [2, 5, 6, 8, 9].contains(raid.volume(0).status) }
     /// The controller is working right now: rebuilding, migrating or verifying, not paused.
     var isActive: Bool { [2, 5, 6].contains(raid.volume(0).status) }
+
+    /// Why a mode change can't run on this unit right now, or nil.
+    var modeChangeBlocker: String? {
+        if !model.canChangeMode { return "Mode changes are turned off for this unrecognised model." }
+        if isBusy {
+            if let b = replaceStep?.bay { return "You can change the RAID mode once the copy onto Bay \(b + 1) finishes." }
+            return "You can change the RAID mode once the G-RAID finishes what it's doing (\(statusText.lowercased()))."
+        }
+        if disks.presentPorts.isEmpty { return "Insert disks to set up the array." }
+        return nil
+    }
 }
 
 /// A drive seen in a bay, kept so a missing drive can still be named.
