@@ -189,9 +189,6 @@ final class AppModel: ObservableObject {
     enum UserRefresh { case idle, running, done }
     @Published private(set) var userRefresh: UserRefresh = .idle
     private var userRefreshStarted = Date.distantPast
-    @Published var suggestDiskUtility = false
-    /// Newly created volumes to reveal in Finder from the notice bar.
-    @Published var revealVolumeURLs: [URL] = []
     var reconnectTask: Task<Void, Never>?
     /// G-RAIDs connected over USB: the controller can only be managed over Thunderbolt.
     @Published var usbGRAIDs: [Candidate] = []
@@ -767,8 +764,6 @@ final class AppModel: ObservableObject {
     func eject(_ unit: Unit) {
         guard begin(.ejecting) else { return }
         message = nil
-        suggestDiskUtility = false
-        revealVolumeURLs = []
         ejectedVolumes[unit.id] = unit.volumes.map(\.bsd)   // volumes only: system partitions are never remounted
         Task { @MainActor in
             for bsd in unit.bsdNames {
@@ -815,8 +810,6 @@ final class AppModel: ObservableObject {
         if phase == .ejected, let bsd = ejectedDisks.sorted().first { path = "/dev/r" + bsd }
         else { path = selected?.path }
         guard let path else { end(); return }
-        suggestDiskUtility = false
-        revealVolumeURLs = []
         message = Notice(.info, "Checking whether the drives are spinning…")
         Task.detached {
             let notice: Notice
@@ -832,8 +825,6 @@ final class AppModel: ObservableObject {
     func mountAgain() {
         guard begin(.mounting(.running)) else { return }
         message = nil
-        suggestDiskUtility = false
-        revealVolumeURLs = []
         let disks = ejectedDisks
         let remembered = ejectedVolumes.values.flatMap { $0 }.filter { vol in
             disks.contains { vol == $0 || vol.hasPrefix($0 + "s") }
@@ -879,8 +870,6 @@ final class AppModel: ObservableObject {
     func mount(_ p: Partition) {
         guard begin(.partitionOp) else { return }
         message = nil
-        suggestDiskUtility = false
-        revealVolumeURLs = []
         Task { @MainActor in
             // System partitions (EFI and similar) mount read-only unless turned off in Settings,
             // so macOS doesn't write its index folders onto them.
@@ -901,8 +890,6 @@ final class AppModel: ObservableObject {
     func unmount(_ p: Partition) {
         guard begin(.partitionOp) else { return }
         message = nil
-        suggestDiskUtility = false
-        revealVolumeURLs = []
         Task { @MainActor in
             var result = await DiskOps.unmount(p.bsd)
             if result == DiskOps.notPermittedText {
@@ -927,14 +914,11 @@ final class AppModel: ObservableObject {
     func changeMode(unit: Unit, mode: TargetMode, name: String, volume: VolumeChoice? = nil) -> Bool {
         guard begin(.changingMode) else { return false }
         message = nil
-        suggestDiskUtility = false
-        revealVolumeURLs = []
         let unitName = self.name(of: unit)
         let knownIDs = Set(self.units.map(\.id))
         let expectedDiskCount = unit.disks.presentPorts.count
         Task.detached {
             var notice: Notice?
-            var succeeded = false
             var waitPlan: PendingVolumePlan?
             do {
                 let dev = try Device(path: unit.path)
@@ -963,12 +947,14 @@ final class AppModel: ObservableObject {
                         )
                     } else {
                         notice = Notice(.done, "Switched to \(mode.label)",
-                                        "The G-RAID reconnects in a few seconds. macOS may show an “initialize” prompt — choosing Ignore keeps the disk blank. Then create a volume on it in Disk Utility.")
+                                        "The G-RAID reconnects in a few seconds. macOS may show an “initialize” prompt — choosing Ignore keeps the disk blank. Then create a volume on it in Disk Utility.",
+                                        action: .openDiskUtility)
                     }
                 case .noAck:
-                    notice = Notice(.info, "The G-RAID is switching to \(mode.label)", "Wait about 30 seconds for it to reconnect, then create a volume on it in Disk Utility.")
+                    notice = Notice(.info, "The G-RAID is switching to \(mode.label)",
+                                    "Wait about 30 seconds for it to reconnect, then create a volume on it in Disk Utility.",
+                                    action: .openDiskUtility)
                 }
-                succeeded = true
                 let event = GRAIDEvent(unitID: unit.id, unitName: unitName, category: .config, severity: .info,
                                        title: "RAID mode change sent", detail: "\(unit.currentTarget?.label ?? modeText(unit.caps.currentMode)) → \(mode.label), named “\(name)”")
                 await MainActor.run { self.log([event]) }
@@ -976,14 +962,12 @@ final class AppModel: ObservableObject {
                 notice = Notice(.problem, "The mode wasn't changed", "\(error)")
             }
             let reported = notice
-            let ok = succeeded
             let plan = waitPlan
             await MainActor.run {
                 if let plan {
                     self.beginVolumeWait(plan)
                 } else {
                     self.message = reported
-                    self.suggestDiskUtility = ok
                     self.end()
                     self.scheduleRefresh()
                 }

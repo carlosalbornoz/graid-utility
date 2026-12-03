@@ -125,9 +125,7 @@ extension AppModel {
         } else {
             guard begin(.waitingForReconnect(plan)) else { return }
         }
-        suggestDiskUtility = false
-        revealVolumeURLs = []
-        message = Notice(.info, "Waiting for the G-RAID to reconnect…", waitingDetail(for: plan))
+        message = Notice(.info, "Waiting for the G-RAID to reconnect…", waitingDetail(for: plan), action: .cancelWait)
         reconnectTask?.cancel()
         reconnectTask = Task { @MainActor in
             await self.waitAndCreateVolumes(for: plan)
@@ -141,12 +139,11 @@ extension AppModel {
         reconnectTask?.cancel()
         reconnectTask = nil
         end()
-        revealVolumeURLs = []
-        suggestDiskUtility = true
         message = Notice(
             .info,
             "Switched to \(plan.mode.label)",
-            "Automatic volume setup was stopped. macOS may show an “initialize” prompt — Ignore keeps the disk blank, and you can create a volume in Disk Utility."
+            "Automatic volume setup was stopped. macOS may show an “initialize” prompt — Ignore keeps the disk blank, and you can create a volume in Disk Utility.",
+            action: .openDiskUtility
         )
         scheduleRefresh()
     }
@@ -226,9 +223,9 @@ extension AppModel {
             notice: Notice(
                 .problem,
                 "Switched to \(plan.mode.label), but the volume wasn't created",
-                "The G-RAID didn't reconnect within 90 seconds — it may still be starting up or waiting for access. Create the volume in Disk Utility when the disk appears."
-            ),
-            suggestDiskUtility: true
+                "The G-RAID didn't reconnect within 90 seconds — it may still be starting up or waiting for access. Create the volume in Disk Utility when the disk appears.",
+                action: .openDiskUtility
+            )
         )
     }
 
@@ -242,9 +239,9 @@ extension AppModel {
                 notice: Notice(
                     .problem,
                     "Switched to \(plan.mode.label), but the volume wasn't created",
-                    "No valid whole disk was found for the reconnected G-RAID. Create the volume in Disk Utility when the disk appears."
-                ),
-                suggestDiskUtility: true
+                    "No valid whole disk was found for the reconnected G-RAID. Create the volume in Disk Utility when the disk appears.",
+                    action: .openDiskUtility
+                )
             )
             return
         }
@@ -283,9 +280,9 @@ extension AppModel {
                 notice: Notice(
                     .problem,
                     "Switched to \(plan.mode.label), but the volume wasn't created",
-                    "\(reason) Create the volume in Disk Utility when the disk appears."
-                ),
-                suggestDiskUtility: true
+                    "\(reason) Create the volume in Disk Utility when the disk appears.",
+                    action: .openDiskUtility
+                )
             )
             return
         }
@@ -310,16 +307,14 @@ extension AppModel {
             detail: "\(plan.choice.format.label) · \(createdNames.joined(separator: ", "))"
         )])
         let detail = urls.isEmpty ? "The volume was created, though macOS hasn't mounted it yet." : nil
+        let action: NoticeAction = urls.isEmpty ? .openDiskUtility : .reveal(urls)
         finishVolumeCreation(
             for: plan,
-            notice: Notice(.done, "Switched to \(plan.mode.label) and created \(quotedNames)", detail),
-            suggestDiskUtility: urls.isEmpty,
-            revealURLs: urls
+            notice: Notice(.done, "Switched to \(plan.mode.label) and created \(quotedNames)", detail, action: action)
         )
     }
 
-    private func finishVolumeCreation(for plan: PendingVolumePlan, notice: Notice,
-                                      suggestDiskUtility: Bool = false, revealURLs: [URL] = []) {
+    private func finishVolumeCreation(for plan: PendingVolumePlan, notice: Notice) {
         switch activity {
         case .waitingForReconnect(let current), .creatingVolume(let current):
             guard current.id == plan.id else { return }
@@ -328,8 +323,6 @@ extension AppModel {
         }
         reconnectTask = nil
         end()
-        self.suggestDiskUtility = suggestDiskUtility
-        self.revealVolumeURLs = revealURLs
         message = notice
         scheduleRefresh(after: 0.5)
     }

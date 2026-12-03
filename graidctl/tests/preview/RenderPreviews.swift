@@ -260,14 +260,29 @@ struct RenderPreviews {
         var r0WithVol = r0.units[0]; r0WithVol.partitions = u.partitions
         renderView("change-step2-volume", AnyView(ChangeModeSheet(unit: r0WithVol, preview: (2, .raid1, true, true, .apfs), commit: { _, _, _ in }, cancel: {}).environmentObject(AppModel())))
         renderView("change-step2-volume-individual", AnyView(ChangeModeSheet(unit: u, preview: (2, .individual, false, true, .apfs), commit: { _, _, _ in }, cancel: {}).environmentObject(AppModel())))
-        // Message bar: good news with an action, and a problem.
+        // Message bar: good news with an action, a problem, waiting for reconnect (with Cancel),
+        // and creating the volume (no Cancel).
         let done = AppModel(); done.phase = .startingUp; done.thunderboltGRAIDs = ["G-RAID with Thunderbolt"]
-        done.message = Notice(.done, "Switched to Protected (RAID 1)", "The G-RAID reconnects in a few seconds. Then create a volume on it in Disk Utility.")
-        done.suggestDiskUtility = true
+        done.message = Notice(.done, "Switched to Protected (RAID 1)", "The G-RAID reconnects in a few seconds. Then create a volume on it in Disk Utility.", action: .openDiskUtility)
         render("notice-done", done)
         let problem = AppModel(); problem.units = [sampleUnit(rebuilding: false)]; problem.phase = .ready
         problem.message = Notice(.problem, "The G-RAID couldn't be ejected", "It's in use by Finder. Quit or close files there and try again.")
         render("notice-problem", problem)
+        let waitPlan = PendingVolumePlan(
+            unitID: u.id, unitName: "G-RAID", mode: .raid1,
+            choice: VolumeChoice(name: "G-RAID", format: .apfs),
+            knownIDs: [u.id], expectedDiskCount: 2, deadline: Date().addingTimeInterval(90)
+        )
+        let waiting = AppModel(); waiting.phase = .startingUp; waiting.thunderboltGRAIDs = ["G-RAID with Thunderbolt"]
+        waiting.previewActivity(.waitingForReconnect(waitPlan))
+        waiting.message = Notice(.info, "Waiting for the G-RAID to reconnect…",
+                                 "About 30 seconds. It comes back empty; “G-RAID” will be created on it (APFS).",
+                                 action: .cancelWait)
+        render("notice-waiting-reconnect", waiting)
+        let creating = AppModel(); creating.phase = .startingUp; creating.thunderboltGRAIDs = ["G-RAID with Thunderbolt"]
+        creating.previewActivity(.creatingVolume(waitPlan))
+        creating.message = Notice(.info, "Creating “G-RAID”…", "APFS (GPT) on the reconnected G-RAID.")
+        render("notice-creating-volume", creating)
         let upd = AppModel(); upd.units = [sampleUnit(rebuilding: false)]; upd.phase = .ready
         UpdateChecker.shared.available = ReleaseInfo(tag: "v2.1", name: nil,
             notes: "## What's new\n\nShows rebuild progress on the drive itself, with time left and speed.",

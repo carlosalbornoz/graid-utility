@@ -151,8 +151,8 @@ struct ContentView: View {
             }
             if let notice = model.message {
                 NoticeBar(notice: notice,
-                          action: noticeAction,
-                          dismiss: dismissNotice)
+                          action: noticeAction(for: notice),
+                          dismiss: { model.message = nil })
                 Divider()
             }
             Group {
@@ -199,30 +199,19 @@ struct ContentView: View {
         }
     }
 
-    /// Action button for the notice bar: cancelling a reconnect wait takes precedence over
-    /// revealing created volumes, which takes precedence over opening Disk Utility.
-    private var noticeAction: (String, () -> Void)? {
-        if case .waitingForReconnect = model.activity {
+    private func noticeAction(for notice: Notice) -> (String, () -> Void)? {
+        switch notice.action {
+        case .none:
+            return nil
+        case .cancelWait:
+            guard case .waitingForReconnect = model.activity else { return nil }
             return ("Cancel", { model.cancelWait() })
-        }
-        if !model.revealVolumeURLs.isEmpty {
-            let urls = model.revealVolumeURLs
+        case .reveal(let urls):
+            guard !urls.isEmpty else { return nil }
             return ("Reveal in Finder", { NSWorkspace.shared.activateFileViewerSelecting(urls) })
-        }
-        if model.suggestDiskUtility {
+        case .openDiskUtility:
             return ("Open Disk Utility", { openDiskUtility() })
         }
-        return nil
-    }
-
-    private func dismissNotice() {
-        if case .waitingForReconnect = model.activity {
-            model.cancelWait()
-            return
-        }
-        model.message = nil
-        model.suggestDiskUtility = false
-        model.revealVolumeURLs = []
     }
 
     /// The connection while a G-RAID is shown; otherwise what the app is doing.
@@ -1437,15 +1426,23 @@ struct EventRow: View {
 
 // MARK: - Messages
 
-/// A message shown in the bar under the toolbar: a short title, an optional sentence, and a tone
-/// that picks the icon.
+enum NoticeAction: Equatable {
+    case none
+    case cancelWait
+    case reveal([URL])
+    case openDiskUtility
+}
+
+/// A message shown in the bar under the toolbar: a short title, an optional sentence, a tone
+/// that picks the icon, and an optional action button.
 struct Notice: Equatable {
     enum Tone { case done, problem, info }
     let tone: Tone
     let title: String
     let detail: String?
-    init(_ tone: Tone, _ title: String, _ detail: String? = nil) {
-        self.tone = tone; self.title = title; self.detail = detail
+    let action: NoticeAction
+    init(_ tone: Tone, _ title: String, _ detail: String? = nil, action: NoticeAction = .none) {
+        self.tone = tone; self.title = title; self.detail = detail; self.action = action
     }
 }
 
