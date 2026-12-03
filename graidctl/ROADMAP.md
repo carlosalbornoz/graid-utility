@@ -324,14 +324,49 @@ Mocked up first (`mockups/LiquidGlassMock.swift`, `mockups/render_mock.sh`), the
   "My files are backed up somewhere else" checkbox; the button names the amount
   ("Erase 718 GB and Switch"). Mockups: `mockups/BannerEraseOptions.swift`.
 
-## Phase 3: create the volume after a mode change (item 7)
+## Phase 3: create the volume after a mode change (item 7) — planned 2026-11-13 after the first real mode change
 
-- After a mode change succeeds and the unit reconnects (matched by unique ID), the app
-  offers "Create a volume": name, format (APFS default, exFAT for sharing with Windows,
-  Mac OS Extended), GPT. It runs `diskutil eraseDisk <format> <name> GPT diskN`, once per
-  disk in Individual mode.
-- Can only be confirmed with a real mode change, so test it with spare disks in the
-  enclosure first.
+The first real mode change (2026-11-13) hit both gaps this phase closes:
+
+- A mode change whose reply was lost to the controller's reset showed "The mode wasn't changed
+  · read of sector 0x11 failed: Device not configured" even though the change applied. Fixed the
+  same day: `performModeChange` treats a read failing after the whole 0xB0 packet was sent as
+  accepted (`sentOpcode` discriminator, self-tested with a simulator fault that detaches the disk
+  the moment the command is accepted). Covers app mode change, app Rebuild, and both CLI forms.
+- The reconnected array is a blank disk, so macOS pops its "disk not initialized" prompt and the
+  done notice sends the user to Disk Utility by hand. The plan below builds the in-app setup.
+
+Design:
+- **Sheet.** In the confirm step (after the backup checkbox), a "Create a volume when it
+  reconnects" card, **on by default** (the user asked to opt out, not in): volume name prefilled
+  with the array name (same character rules as `modeChangeProblem`), format picker APFS
+  (default) / Mac OS Extended / exFAT, GPT always. Off = today's behaviour, and the done notice
+  then warns that macOS may show its initialize prompt (Ignore keeps the disk blank).
+- **Wait for the reconnect.** After `.accepted` (including the reset-beats-reply path), keep
+  `isWorking` in a cancellable "Waiting for the G-RAID to reconnect (about 30 seconds)…" state
+  (feature idea 5) and watch scans for the unit, matched by unique ID (stable across mode
+  changes per the firmware review; one older note says unverified — so if the ID changed, fall
+  back to the single new unit that appeared in the window, and only proceed when exactly one
+  candidate exists, so a second enclosure can never be picked).
+- **Partition.** One whole disk for RAID 0/1, two for Individual: per disk run
+  `diskutil eraseDisk <APFS|JHFS+|ExFAT> <name> GPT diskN`, named "<name> 1" / "<name> 2" in
+  Individual mode. Try as the user first; on a permissions error fall back to the existing
+  admin path (`DiskOps.asAdmin`, one password prompt), like unmount does.
+- **The macOS prompt can't be suppressed** (it is Disk Utility's DiskArbitration blank-disk
+  prompt; no third-party API). Partitioning within seconds of the disk appearing either beats
+  it or outlives it: clicking Initialize then just opens Disk Utility on a disk already being
+  erased. Mention the possible prompt in the sheet's fine print so it isn't a surprise.
+- **Outcome.** Green notice "Switched to <mode> and created <name>" with Reveal in Finder, and a
+  config event in history. If no disk appears within 90 s (the Starting-up threshold): amber
+  notice pointing at Disk Utility, no retry loop.
+- **Safety.** The setup plan lives in memory, tied to the accepted change: quitting the app or
+  cancelling the wait never formats anything, and `eraseDisk` only ever runs on whole disks
+  belonging to the just-matched unit that this app reset seconds before. No general format
+  affordance anywhere else.
+- Can only be confirmed with a real mode change, so test with spare disks in the enclosure
+  first; the pure parts (plan builder: disk count, names, fs → args, unit matcher, the
+  one-candidate guard) get self-tests, and the diskutil call is checked on a throwaway disk
+  image first (as the read-only mount checks were).
 
 ## Phase 4: firmware backup and sensor probe (items 10–11)
 

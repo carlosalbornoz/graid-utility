@@ -27,3 +27,10 @@ __pycache__/
 
 # Raw video clips for social posts (large, personal)
 video/
+
+# Social post drafts and screenshots (personal)
+fb-post-assets/
+
+# Local audit working notes and test backups
+.audit/
+graid-fresh-test-backup/
