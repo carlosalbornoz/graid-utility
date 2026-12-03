@@ -512,7 +512,7 @@ struct ArrayTab: View {
 
         }
         .sheet(isPresented: $sheet.open) {
-            ChangeModeSheet(unit: unit, preview: sheet.choice.map { (1, $0, false) }) { mode, name in
+            ChangeModeSheet(unit: unit, preview: sheet.choice.map { (1, $0, false, true, .apfs) }) { mode, name, _ in
                 if model.changeMode(unit: unit, mode: mode, name: name) { sheet.open = false }
             } cancel: { sheet.open = false }
             // A new unit means a new sheet: nothing confirmed for the old one carries over.

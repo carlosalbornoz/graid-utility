@@ -136,8 +136,8 @@ extension TargetMode {
 
 struct ChangeModeSheet: View {
     let unit: Unit
-    var preview: (step: Int, choice: TargetMode?, backedUp: Bool)? = nil   // used by tests/render_previews.sh
-    let commit: (TargetMode, String) -> Void
+    var preview: (step: Int, choice: TargetMode?, backedUp: Bool, createVolume: Bool, format: VolumeFormat)? = nil   // used by tests/render_previews.sh
+    let commit: (TargetMode, String, VolumeChoice?) -> Void
     let cancel: () -> Void
 
     final class Form: ObservableObject {
@@ -146,6 +146,9 @@ struct ChangeModeSheet: View {
         @Published var name = "G-RAID"
         @Published var backedUp = false
         @Published var showDisks = false
+        @Published var createVolume = true
+        @Published var volumeName = "G-RAID"
+        @Published var format: VolumeFormat = .apfs
     }
     @StateObject private var form = Form()
 
@@ -157,7 +160,14 @@ struct ChangeModeSheet: View {
         .frame(width: 540)
         .onAppear {
             if !unit.caps.raidSetName.isEmpty { form.name = unit.caps.raidSetName }
-            if let p = preview { form.step = p.step; form.choice = p.choice; form.backedUp = p.backedUp }
+            form.volumeName = form.name
+            if let p = preview {
+                form.step = p.step
+                form.choice = p.choice
+                form.backedUp = p.backedUp
+                form.createVolume = p.createVolume
+                form.format = p.format
+            }
         }
     }
 
@@ -189,7 +199,11 @@ struct ChangeModeSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
-                Button("Continue") { form.backedUp = false; form.step = 2 }
+                Button("Continue") {
+                    form.backedUp = false
+                    form.volumeName = form.name
+                    form.step = 2
+                }
                     .keyboardShortcut(.defaultAction)
                     .disabled(form.choice == nil || problem != nil)
             }
@@ -297,8 +311,7 @@ struct ChangeModeSheet: View {
             NumberedSteps(title: "What happens next", steps: [
                 "The G-RAID ejects and sets itself up. Takes a few seconds.",
                 "It reconnects by itself, empty.",
-                mode == .individual ? "Create a volume on each disk in Disk Utility, then copy your files back."
-                    : "Create a volume on it in Disk Utility, then copy your files back.",
+                finalStep(mode: mode),
             ])
             DisclosureGroup(isExpanded: $form.showDisks) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -314,15 +327,93 @@ struct ChangeModeSheet: View {
             Divider()
             Toggle(isOn: $form.backedUp) { Text("My files are backed up somewhere else") }
                 .toggleStyle(.checkbox)
+            volumeSetupCard(mode: mode)
             HStack {
                 Button("Back") { form.step = 1 }
                 Spacer()
                 Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
-                Button(used > 0 ? "Erase \(formatBytes(used)) and Switch" : "Erase and Switch") { commit(mode, form.name) }
-                    .buttonStyle(.borderedProminent).tint(.red)
-                    .disabled(!form.backedUp)
+                Button(used > 0 ? "Erase \(formatBytes(used)) and Switch" : "Erase and Switch") {
+                    let volume = form.createVolume ? VolumeChoice(name: form.volumeName, format: form.format) : nil
+                    commit(mode, form.name, volume)
+                }
+                .buttonStyle(.borderedProminent).tint(.red)
+                .disabled(!form.backedUp || volumeProblem != nil)
             }
         }
+    }
+
+    private var volumeProblem: String? {
+        form.createVolume ? volumeNameProblem(form.volumeName) : nil
+    }
+
+    private func finalStep(mode: TargetMode) -> String {
+        guard form.createVolume else {
+            return mode == .individual
+                ? "Create a volume on each disk in Disk Utility, then copy your files back."
+                : "Create a volume on it in Disk Utility, then copy your files back."
+        }
+        let base = form.volumeName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if mode == .individual {
+            let names = base.isEmpty ? "two volumes" : "“\(form.volumeName) 1” and “\(form.volumeName) 2”"
+            return "G-RAID Utility creates \(names) (\(form.format.label)) when it reconnects, then you can copy your files back."
+        }
+        let name = base.isEmpty ? "the volume" : "“\(form.volumeName)”"
+        return "G-RAID Utility creates \(name) (\(form.format.label)) when it reconnects, then you can copy your files back."
+    }
+
+    /// Optional volume setup on reconnect, on by default and never persisted across sheets.
+    private func volumeSetupCard(mode: TargetMode) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: $form.createVolume) {
+                Text("Create a volume when it reconnects").font(.callout.weight(.semibold))
+            }
+            .toggleStyle(.checkbox)
+
+            if form.createVolume {
+                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 8) {
+                    GridRow {
+                        Text("Name").font(.callout).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 3) {
+                            TextField("G-RAID", text: $form.volumeName).frame(width: 180)
+                            if let vp = volumeProblem {
+                                Label(vp, systemImage: "exclamationmark.triangle")
+                                    .font(.caption).foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else if mode == .individual {
+                                Text("Creates “\(form.volumeName) 1” and “\(form.volumeName) 2”, one per disk.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else {
+                                Text("Shown in Finder, up to 15 ASCII characters.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    GridRow {
+                        Text("Format").font(.callout).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Picker("Format", selection: $form.format) {
+                                ForEach(VolumeFormat.allCases) { f in Text(f.label).tag(f) }
+                            }
+                            .labelsHidden().pickerStyle(.segmented)
+                            Text("Partition map: GPT.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Text("macOS may show an “initialize” prompt when the G-RAID reconnects. Choosing Initialize just opens Disk Utility on a disk this setup is already erasing; the prompt can be ignored.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("macOS may show an “initialize” prompt when the G-RAID reconnects. Choosing Ignore keeps the disk blank; you can then create the volume yourself in Disk Utility.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5))
     }
 
     /// The red bar that says what is lost, with the amount when it can be measured.
