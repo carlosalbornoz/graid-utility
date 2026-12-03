@@ -288,6 +288,34 @@ func selfTest() -> Bool {
     check("name: forbidden characters rejected for RAID", modeChangeProblem(mode: .raid1, name: "My,Array", disks: twoOnline) != nil)
     check("name: plain name accepted", modeChangeProblem(mode: .raid0, name: "Studio-01", disks: twoOnline) == nil)
     check("name: ignored for Individual", modeChangeProblem(mode: .individual, name: "a$b", disks: twoOnline) == nil)
+    check("volume: empty name rejected", volumeNameProblem("") != nil && volumeNameProblem("   ") != nil)
+    check("volume: forbidden characters rejected", volumeNameProblem("a,b") != nil)
+    check("volume: 16 ASCII characters rejected", volumeNameProblem("1234567890123456") != nil)
+    check("volume: non-ASCII rejected", volumeNameProblem("Café") != nil)
+    check("volume: plain names accepted", volumeNameProblem("Studio-01") == nil && volumeNameProblem("G-RAID") == nil)
+    let r0Jobs = volumeJobs(mode: .raid0, name: "Studio", format: .apfs, disks: ["disk7"])
+    let r1Jobs = volumeJobs(mode: .raid1, name: "Studio", format: .apfs, disks: ["disk7"])
+    check("volume: RAID 0 and RAID 1 build one APFS eraseDisk job",
+          r0Jobs == [PartitionJob(disk: "disk7", arguments: ["eraseDisk", "APFS", "Studio", "GPT", "disk7"], volumeName: "Studio")]
+          && r1Jobs == r0Jobs)
+    let indJobs = volumeJobs(mode: .individual, name: "Studio", format: .exfat, disks: ["disk8", "disk7"])
+    check("volume: Individual sorts disks and numbers names with ExFAT",
+          indJobs == [
+              PartitionJob(disk: "disk7", arguments: ["eraseDisk", "ExFAT", "Studio 1", "GPT", "disk7"], volumeName: "Studio 1"),
+              PartitionJob(disk: "disk8", arguments: ["eraseDisk", "ExFAT", "Studio 2", "GPT", "disk8"], volumeName: "Studio 2"),
+          ])
+    let indOne = volumeJobs(mode: .individual, name: "Studio", format: .apfs, disks: ["disk7"])
+    check("volume: Individual with one disk creates one numbered job",
+          indOne == [PartitionJob(disk: "disk7", arguments: ["eraseDisk", "APFS", "Studio 1", "GPT", "disk7"], volumeName: "Studio 1")])
+    let hfsJobs = volumeJobs(mode: .raid1, name: "Archive", format: .macosExtended, disks: ["disk7"])
+    check("volume: Mac OS Extended maps to JHFS+",
+          hfsJobs == [PartitionJob(disk: "disk7", arguments: ["eraseDisk", "JHFS+", "Archive", "GPT", "disk7"], volumeName: "Archive")])
+    let allJobs = r0Jobs + r1Jobs + indJobs + indOne + hfsJobs
+    check("volume: every job targets a whole disk, never a partition",
+          allJobs.allSatisfy { $0.arguments.last.map(isWholeDiskName) == true }
+          && volumeJobs(mode: .raid1, name: "Studio", format: .apfs, disks: ["disk7s1", "disk7s2"]).isEmpty)
+    check("volume: natural BSD sort puts disk2 before disk10",
+          volumeJobs(mode: .individual, name: "D", format: .apfs, disks: ["disk10", "disk2"]).map(\.disk) == ["disk2", "disk10"])
     check("spare: accepted for RAID 1", modeChangeProblem(mode: .raid1, name: "G-RAID", disks: diskStatus([0, 9])) == nil)
     check("spare: refused for Individual", modeChangeProblem(mode: .individual, name: "", disks: diskStatus([0, 9])) != nil)
     check("raid1 status: Online with a Missing member reads Degraded", effectiveVolumeStatus(mode: 2, volumeStatus: 0, portStatuses: [0, 3]) == 1)
@@ -363,6 +391,26 @@ func selfTest() -> Bool {
         check("missing: only one of two disks ejected is not an eject", partly.ejected.isEmpty && partly.glitch == ["c"])
         let unknown = resolveMissingUnits(["z"], diskNames: names, ejected: [], present: ["disk4"], missCount: &misses)
         check("missing: a unit with no known disk is gone", unknown.gone == ["z"])
+    }
+
+    // --- Reconnect matcher after a mode change ---
+    do {
+        let known: Set<String> = ["aaa", "bbb"]
+        check("reconnect: exact expected ID wins even with another new unit present",
+              matchReconnectUnit(expectedID: "aaa", knownIDs: known,
+                                 candidates: [(id: "ccc", bsdNames: ["disk8"]), (id: "aaa", bsdNames: ["disk7"])]) == ["disk7"])
+        check("reconnect: changed ID matches when exactly one new unit appears",
+              matchReconnectUnit(expectedID: "aaa", knownIDs: known,
+                                 candidates: [(id: "bbb", bsdNames: ["disk5"]), (id: "ccc", bsdNames: ["disk7"])]) == ["disk7"])
+        check("reconnect: changed ID with two new units matches neither",
+              matchReconnectUnit(expectedID: "aaa", knownIDs: known,
+                                 candidates: [(id: "ccc", bsdNames: ["disk7"]), (id: "ddd", bsdNames: ["disk8"])]) == nil)
+        check("reconnect: expected absent with only known units stays waiting",
+              matchReconnectUnit(expectedID: "aaa", knownIDs: known,
+                                 candidates: [(id: "bbb", bsdNames: ["disk5"])]) == nil)
+        check("reconnect: expected present alone matches",
+              matchReconnectUnit(expectedID: "aaa", knownIDs: ["aaa"],
+                                 candidates: [(id: "aaa", bsdNames: ["disk7"])]) == ["disk7"])
     }
 
     // --- Event log file ---
