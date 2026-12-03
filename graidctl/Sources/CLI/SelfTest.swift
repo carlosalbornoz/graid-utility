@@ -481,13 +481,13 @@ func selfTest() -> Bool {
           volumeJobs(mode: .individual, name: "D", format: .apfs, disks: ["disk10", "disk2"]).map(\.disk) == ["disk2", "disk10"])
     check("spare: accepted for RAID 1", modeChangeProblem(mode: .raid1, name: "G-RAID", disks: diskStatus([0, 9])) == nil)
     check("spare: refused for Individual", modeChangeProblem(mode: .individual, name: "", disks: diskStatus([0, 9])) != nil)
-    check("raid1 status: Online with a Missing member reads Degraded", effectiveVolumeStatus(mode: 2, volume: .online, ports: [.online, .missing]) == .degraded)
-    check("raid1 status: no surviving member reads Broken", effectiveVolumeStatus(mode: 2, volume: .online, ports: [.missing, .missing]) == .broken)
-    check("raid1 status: healthy stays Online", effectiveVolumeStatus(mode: 2, volume: .online, ports: [.online, .online]) == .online)
-    check("raid1 status: Online with a Failed member reads Degraded", effectiveVolumeStatus(mode: 2, volume: .online, ports: [.online, .failed]) == .degraded)
-    check("raid1 status: failing-but-readable copy keeps it Degraded, not Broken", effectiveVolumeStatus(mode: 2, volume: .online, ports: [.predictiveFailure, .failed]) == .degraded)
-    check("raid1 status: predictive failure alone stays Online", effectiveVolumeStatus(mode: 2, volume: .online, ports: [.predictiveFailure, .online]) == .online)
-    check("raid0 status: untouched", effectiveVolumeStatus(mode: 1, volume: .online, ports: [.online, .missing]) == .online)
+    check("raid1 status: Online with a Missing member reads Degraded", UnitStatus.effectiveVolume(mode: 2, raw: .online, ports: [.online, .missing]) == .degraded)
+    check("raid1 status: no surviving member reads Broken", UnitStatus.effectiveVolume(mode: 2, raw: .online, ports: [.missing, .missing]) == .broken)
+    check("raid1 status: healthy stays Online", UnitStatus.effectiveVolume(mode: 2, raw: .online, ports: [.online, .online]) == .online)
+    check("raid1 status: Online with a Failed member reads Degraded", UnitStatus.effectiveVolume(mode: 2, raw: .online, ports: [.online, .failed]) == .degraded)
+    check("raid1 status: failing-but-readable copy keeps it Degraded, not Broken", UnitStatus.effectiveVolume(mode: 2, raw: .online, ports: [.predictiveFailure, .failed]) == .degraded)
+    check("raid1 status: predictive failure alone stays Online", UnitStatus.effectiveVolume(mode: 2, raw: .online, ports: [.predictiveFailure, .online]) == .online)
+    check("raid0 status: untouched", UnitStatus.effectiveVolume(mode: 1, raw: .online, ports: [.online, .missing]) == .online)
 
     // --- Typed status table equivalence across all 256 byte values (0x00...0xFF) ---
     do {
@@ -601,6 +601,81 @@ func selfTest() -> Bool {
             let expected: DiskState.Tone = refDiskGreen.contains(b) ? .ok : (refDiskOrange.contains(b) ? .warning : .problem)
             return DiskState(raw: b).tone == expected
         })
+    }
+
+    // --- One parsed unit status: M3 (P6), M4 (P4), L2 (P5) ---
+    do {
+        func makeUnitStatus(mode: UInt8 = 2, rawVol: UInt8 = 0, ports: [UInt8]) -> UnitStatus {
+            var c = ControllerSimulator.capturedCaps; c[36] = mode
+            var r = ControllerSimulator.capturedRaid; r[0] = mode; r[4] = rawVol
+            let blocks: UInt64 = 7_813_922_816
+            for i in 0..<8 { r[4 + 8 + i] = UInt8((blocks >> (56 - 8 * UInt64(i))) & 0xFF) }
+            var d = ControllerSimulator.capturedDisks
+            for (i, s) in ports.enumerated() { d[4 + i * 76] = s }
+            return UnitStatus(caps: Capabilities(raw: c), raid: RaidStatus(raw: r), disks: DiskStatus(raw: d))
+        }
+        func evs(_ a: UnitStatus, _ b: UnitStatus) -> [GRAIDEvent] {
+            diffSnapshots(old: ["u": UnitSnapshot(id: "u", name: "G-RAID", status: a)],
+                          new: ["u": UnitSnapshot(id: "u", name: "G-RAID", status: b)],
+                          confirmedGone: [])
+        }
+
+        // M4 (P4): event diffing uses effective volume status even when controller still reports Online.
+        let p4Online = makeUnitStatus(rawVol: 0, ports: [0, 0])
+        let p4OneMissing = makeUnitStatus(rawVol: 0, ports: [0, 3])
+        let p4BothMissing = makeUnitStatus(rawVol: 0, ports: [3, 3])
+        let m4Degraded = evs(p4Online, p4OneMissing)
+        let m4Broken = evs(p4OneMissing, p4BothMissing)
+        check("M4 (P4): [0,0] -> [0,3] with raw Online logs Array degraded and Disk 2 missing",
+              p4OneMissing.volume == .degraded
+              && m4Degraded.contains { $0.category == .array && $0.severity == .critical && $0.title == "Array degraded" && $0.detail == "Online → Degraded" }
+              && m4Degraded.contains { $0.category == .disk && $0.severity == .critical && $0.title == "Disk 2 missing" })
+        check("M4 (P4): [0,3] -> [3,3] with raw Online logs Array broken and Disk 1 missing",
+              p4BothMissing.volume == .broken
+              && m4Broken.contains { $0.category == .array && $0.severity == .critical && $0.title == "Array broken" && $0.detail == "Degraded → Broken" }
+              && m4Broken.contains { $0.category == .disk && $0.severity == .critical && $0.title == "Disk 1 missing" })
+
+        // L2 (P5): rebuild-state transitions in the event log.
+        let p5Resumed = evs(makeUnitStatus(rawVol: 8, ports: [0, 0x11]), makeUnitStatus(rawVol: 2, ports: [0, 1]))
+        let p5PausedDone = evs(makeUnitStatus(rawVol: 8, ports: [0, 0x11]), makeUnitStatus(rawVol: 0, ports: [0, 0]))
+        let p5Started = evs(makeUnitStatus(rawVol: 1, ports: [0, 4]), makeUnitStatus(rawVol: 2, ports: [0, 1]))
+        let p5Done = evs(makeUnitStatus(rawVol: 2, ports: [0, 1]), makeUnitStatus(rawVol: 0, ports: [0, 0]))
+        let p5Degraded = evs(makeUnitStatus(rawVol: 2, ports: [0, 1]), makeUnitStatus(rawVol: 1, ports: [0, 3]))
+        check("L2 (P5): Paused -> Rebuilding logs Rebuild resumed",
+              p5Resumed.contains { $0.category == .array && $0.severity == .warning && $0.title == "Rebuild resumed" && $0.detail == "Rebuilding Paused → Rebuilding" })
+        check("L2 (P5): Paused -> Online logs Rebuild finished",
+              p5PausedDone.contains { $0.category == .array && $0.severity == .info && $0.title == "Rebuild finished" && $0.detail == "The array is online again." })
+        check("L2 (P5): Degraded -> Rebuilding logs Rebuild started",
+              p5Started.contains { $0.category == .array && $0.severity == .warning && $0.title == "Rebuild started" && $0.detail == "Degraded → Rebuilding" })
+        check("L2 (P5): Rebuilding -> Online logs Rebuild finished",
+              p5Done.contains { $0.category == .array && $0.severity == .info && $0.title == "Rebuild finished" })
+        check("L2 (P5): Rebuilding -> Degraded logs Array degraded",
+              p5Degraded.contains { $0.category == .array && $0.severity == .critical && $0.title == "Array degraded" && $0.detail == "Rebuilding → Degraded" })
+
+        // M3 (P6): replace guide and rebuildProblem both read UnitStatus.volume (effective).
+        let p6Mismatch = makeUnitStatus(rawVol: 0, ports: [0, 5])
+        let p6Rejected = makeUnitStatus(rawVol: 0, ports: [0, 6])
+        let p6Failed = makeUnitStatus(rawVol: 0, ports: [0, 8])
+        let p6Broken = makeUnitStatus(rawVol: 0, ports: [3, 3])
+        check("M3 (P6): [Online, ID Mismatch] with raw Online -> guide waiting and rebuildProblem allows manual fallback",
+              p6Mismatch.volume == .degraded
+              && p6Mismatch.replaceStep == .waiting(bay: 1)
+              && rebuildProblem(p6Mismatch, source: 0) == nil)
+        check("M3 (P6): [Online, Rejected] with raw Online -> guide checking and rebuildProblem allows manual fallback",
+              p6Rejected.volume == .degraded
+              && p6Rejected.replaceStep == .checking(bay: 1)
+              && rebuildProblem(p6Rejected, source: 0) == nil)
+        let failedProblem = rebuildProblem(p6Failed, source: 0)
+        check("M3 (P6): [Online, Failed] with raw Online -> guide remove and rebuildProblem refuses for Failed bay, not Online array",
+              p6Failed.volume == .degraded
+              && p6Failed.replaceStep == .remove(bay: 1)
+              && failedProblem?.contains("Bay 2 is Failed") == true
+              && failedProblem?.contains("Online") == false)
+        let brokenProblem = rebuildProblem(p6Broken, source: 0)
+        check("M3 (P6): [Missing, Missing] with raw Online -> Broken, no guide, rebuildProblem reports Broken",
+              p6Broken.volume == .broken
+              && p6Broken.replaceStep == nil
+              && brokenProblem?.contains("Broken") == true)
     }
     let rf = Command.readFlash(address: 0x1F80)
     check("flash read: query class, opcode 0x20, address >> 7", rf.control == [0x00, 0x04, 0xEF, 0xFF] && rf.command == [0x20, 0x00, 0x00, 0x3F])

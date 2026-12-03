@@ -792,7 +792,7 @@ struct DriveBay: View {
     private var note: (text: String, symbol: String, color: Color)? {
         let mode = unit.currentTarget
         if let p = port, mode == .raid1 {
-            let degraded = unit.raid.volume(0).state == .degraded
+            let degraded = unit.volumeStatus == .degraded
             switch p.state {
             case .blank:
                 // Short under the card; the full explanation is in the drive's details.
@@ -965,7 +965,7 @@ struct DriveBay: View {
                 }
                 .font(.callout)
             }
-            if let p = port, let full = p.state.explanation(degradedRAID1: unit.raid.volume(0).state == .degraded) {
+            if let p = port, let full = p.state.explanation(degradedRAID1: unit.volumeStatus == .degraded) {
                 Text(full).font(.callout).fixedSize(horizontal: false, vertical: true)
             } else if let note {
                 Text(note.text).font(.callout).fixedSize(horizontal: false, vertical: true)

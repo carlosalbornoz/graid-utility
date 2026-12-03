@@ -1070,6 +1070,46 @@ func computeReplaceStep(mode: UInt8, volume: VolumeState, bays: [DiskState?]) ->
     return nil
 }
 
+/// Parsed controller status for one unit: computes the effective volume state once so
+/// guards, the replace guide, events and the UI all agree.
+struct UnitStatus {
+    let caps: Capabilities
+    let raid: RaidStatus
+    let disks: DiskStatus
+    /// Corrected volume state. In RAID 1 the controller can keep saying Online while a member
+    /// has lost its copy (Missing, Failed, ID Mismatch or Rejected); this reports Degraded when
+    /// a full copy survives, or Broken when none does.
+    let volume: VolumeState
+
+    init(caps: Capabilities, raid: RaidStatus, disks: DiskStatus) {
+        self.caps = caps
+        self.raid = raid
+        self.disks = disks
+        self.volume = Self.effectiveVolume(mode: caps.currentMode,
+                                           raw: raid.volume(0).state,
+                                           ports: disks.presentPorts.map(\.state))
+    }
+
+    var mode: UInt8 { caps.currentMode }
+    var rawVolume: VolumeState { raid.volume(0).state }
+
+    /// Each of the two bays' disk state, nil when the bay is empty.
+    var bays: [DiskState?] {
+        let present = disks.presentPorts
+        return (0..<2).map { i in present.first { $0.index == i }?.state }
+    }
+
+    /// Where replacing a RAID 1 drive stands, or nil when nothing needs replacing.
+    var replaceStep: ReplaceStep? {
+        computeReplaceStep(mode: mode, volume: volume, bays: bays)
+    }
+
+    static func effectiveVolume(mode: UInt8, raw: VolumeState, ports: [DiskState]) -> VolumeState {
+        guard mode == 2, raw == .online, ports.contains(where: \.lostCopy) else { return raw }
+        return ports.contains(where: \.holdsCopy) ? .degraded : .broken
+    }
+}
+
 /// Which drive a RAID 1 is running on, by serial: the only Online member while it's degraded.
 /// Nil when that isn't a single drive (both Online, rebuilding, or not RAID 1).
 func soleActiveMember(mode: UInt8, volume: VolumeState, disks: DiskStatus) -> (bay: Int, serial: String)? {
@@ -1077,6 +1117,10 @@ func soleActiveMember(mode: UInt8, volume: VolumeState, disks: DiskStatus) -> (b
     let online = disks.presentPorts.filter { $0.state == .online }
     guard online.count == 1, let p = online.first, !p.serial.isEmpty else { return nil }
     return (p.index, p.serial)
+}
+
+func soleActiveMember(_ status: UnitStatus) -> (bay: Int, serial: String)? {
+    soleActiveMember(mode: status.mode, volume: status.volume, disks: status.disks)
 }
 
 /// A swap: the array was running on one drive and is now running on another, without a rebuild
@@ -1093,14 +1137,6 @@ func replacementMinBlocks(volumeBlocks: UInt64) -> UInt64 { volumeBlocks + 0x100
 
 /// A rough rebuild time: the G-RAID manuals give about 2 hours per TB of the mirrored volume.
 func rebuildEstimate(volumeBytes: Double) -> TimeInterval { volumeBytes / 1e12 * 2 * 3600 }
-
-/// The volume status to show. For RAID 1 the controller can keep saying Online while a member is
-/// Missing; the original then reports Degraded (a copy survives) or Broken (none does). A member
-/// that is Failed, ID Mismatch or Rejected holds no usable copy either, so it counts the same.
-func effectiveVolumeStatus(mode: UInt8, volume: VolumeState, ports: [DiskState]) -> VolumeState {
-    guard mode == 2, volume == .online, ports.contains(where: \.lostCopy) else { return volume }
-    return ports.contains(where: \.holdsCopy) ? .degraded : .broken
-}
 
 // MARK: - Drive labels
 // Neutral by design: everything comes from what every drive reports (model text, serial,
@@ -1187,23 +1223,26 @@ func modeChangePayload(mode: TargetMode, name: String, disks: DiskStatus) -> [UI
 /// Why a manual rebuild can't run, or nil. A rebuild copies the source bay (0 or 1) onto the
 /// other bay of a degraded RAID 1. The source must be Online; the other bay must hold a disk the
 /// controller isn't using (Blank, ID Mismatch, Rejected, Spare or Not Participating) that's big enough.
-func rebuildProblem(caps: Capabilities, raid: RaidStatus, disks: DiskStatus, source: Int) -> String? {
-    guard caps.currentMode == 2 else { return "A rebuild only applies to Protected (RAID 1). This G-RAID is \(modeText(caps.currentMode))." }
-    let volume = raid.volume(0)
-    guard volume.state == .degraded else { return "The array is \(volume.state.text), not Degraded, so there's nothing to rebuild." }
+func rebuildProblem(_ status: UnitStatus, source: Int) -> String? {
+    guard status.mode == 2 else { return "A rebuild only applies to Protected (RAID 1). This G-RAID is \(modeText(status.mode))." }
+    guard status.volume == .degraded else { return "The array is \(status.volume.text), not Degraded, so there's nothing to rebuild." }
     guard source == 0 || source == 1 else { return "The source must be Bay 1 or Bay 2." }
-    let present = disks.presentPorts
+    let present = status.disks.presentPorts
     guard let src = present.first(where: { $0.index == source }) else { return "Bay \(source + 1) is empty; the source must hold the good copy." }
     guard src.state == .online else { return "Bay \(source + 1) is \(src.state.text). The source must be Online: it's the copy that's kept." }
     guard let dst = present.first(where: { $0.index == 1 - source }) else { return "Bay \(2 - source) is empty. Insert the drive to copy onto first." }
     guard dst.state.rebuildTarget else {
         return "Bay \(2 - source) is \(dst.state.text). Only a Blank, Rejected, ID Mismatch, Spare or Not Participating drive can be copied onto."
     }
-    let need = replacementMinBlocks(volumeBlocks: volume.totalBlocks)
+    let need = replacementMinBlocks(volumeBlocks: status.raid.volume(0).totalBlocks)
     guard dst.totalBlocks >= need else {
         return "The drive in Bay \(2 - source) is too small: \(formatBytes(dst.capacityBytes)), and the copy needs \(formatBytes(Double(need) * Double(dst.bytesPerBlock)))."
     }
     return nil
+}
+
+func rebuildProblem(caps: Capabilities, raid: RaidStatus, disks: DiskStatus, source: Int) -> String? {
+    rebuildProblem(UnitStatus(caps: caps, raid: raid, disks: disks), source: source)
 }
 
 /// The old app's Rebuild_thread: a normal ModeChange to RAID 1 with payload[0x0A] = 0x81 (the
@@ -1397,16 +1436,17 @@ enum ModeChangeExpectation: Equatable {
     case rebuild(targetBay: Int)
 
     func matches(caps: Capabilities, raid: RaidStatus, disks: DiskStatus) -> Bool {
+        let status = UnitStatus(caps: caps, raid: raid, disks: disks)
         switch self {
         case .modeChange(let mode, let name):
-            guard caps.currentMode == mode.rawValue else { return false }
+            guard status.mode == mode.rawValue else { return false }
             // Individual mode has no array name on hardware.
             if mode == .individual { return true }
             let expected = String(decoding: name.utf8.prefix(15), as: UTF8.self)
                 .trimmingCharacters(in: .whitespaces)
             return caps.raidSetName == expected
         case .rebuild(let targetBay):
-            if raid.volume(0).state == .rebuilding { return true }
+            if status.volume == .rebuilding { return true }
             if let port = disks.presentPorts.first(where: { $0.index == targetBay }),
                port.state.receivingCopy { return true }
             return false
@@ -1414,14 +1454,14 @@ enum ModeChangeExpectation: Equatable {
     }
 
     func stateSummary(caps: Capabilities, raid: RaidStatus, disks: DiskStatus) -> String {
+        let status = UnitStatus(caps: caps, raid: raid, disks: disks)
         switch self {
         case .modeChange:
             let name = caps.raidSetName.isEmpty ? "unnamed" : "“\(caps.raidSetName)”"
-            return "\(modeText(caps.currentMode)) (\(name))"
+            return "\(modeText(status.mode)) (\(name))"
         case .rebuild(let targetBay):
-            let vol = raid.volume(0).state.text
             let bay = disks.presentPorts.first(where: { $0.index == targetBay }).map(\.state.text) ?? "Empty"
-            return "\(modeText(caps.currentMode)), \(vol), Bay \(targetBay + 1) \(bay)"
+            return "\(modeText(status.mode)), \(status.volume.text), Bay \(targetBay + 1) \(bay)"
         }
     }
 

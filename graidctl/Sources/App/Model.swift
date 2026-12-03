@@ -9,14 +9,26 @@ struct Unit: Identifiable {
     let path: String
     let bsdNames: [String]
     let productName: String
-    let caps: Capabilities
-    let raid: RaidStatus
-    let disks: DiskStatus
+    let status: UnitStatus
+    var caps: Capabilities { status.caps }
+    var raid: RaidStatus { status.raid }
+    var disks: DiskStatus { status.disks }
     /// Every partition on the unit's disks: volumes, system partitions, unreadable ones.
     var partitions: [Partition] = []
     /// How far a running RAID 1 rebuild has got, read from controller RAM (nil when none runs
     /// or the firmware's layout isn't known).
     var rebuild: RebuildPosition? = nil
+
+    init(path: String, bsdNames: [String], productName: String,
+         caps: Capabilities, raid: RaidStatus, disks: DiskStatus,
+         partitions: [Partition] = [], rebuild: RebuildPosition? = nil) {
+        self.path = path
+        self.bsdNames = bsdNames
+        self.productName = productName
+        self.status = UnitStatus(caps: caps, raid: raid, disks: disks)
+        self.partitions = partitions
+        self.rebuild = rebuild
+    }
 
     /// Mounted volumes (never system partitions such as EFI, even when mounted).
     var volumes: [MountedVolume] {
@@ -32,7 +44,7 @@ struct Unit: Identifiable {
     var hasMountedPartitions: Bool { partitions.contains(where: \.isMounted) }
 
     var model: DeviceModel { DeviceModel.identify(caps) }
-    func snapshot(named name: String) -> UnitSnapshot { UnitSnapshot(id: id, name: name, caps: caps, raid: raid, disks: disks) }
+    func snapshot(named name: String) -> UnitSnapshot { UnitSnapshot(id: id, name: name, status: status) }
 
     /// The array name, or the product name in Individual mode (see `unitNames`).
     var baseName: String {
@@ -60,11 +72,8 @@ struct Unit: Identifiable {
         return volumeStatus.text
     }
 
-    /// The volume status, corrected for a RAID 1 member the controller reports Missing.
-    var volumeStatus: VolumeState {
-        effectiveVolumeStatus(mode: caps.currentMode, volume: raid.volume(0).state,
-                              ports: disks.presentPorts.map(\.state))
-    }
+    /// The effective volume state, computed once in `status`.
+    var volumeStatus: VolumeState { status.volume }
 
     var capacityText: String {
         let v = raid.volume(0)
@@ -91,15 +100,10 @@ struct Unit: Identifiable {
     var currentTarget: TargetMode? { TargetMode(rawValue: caps.currentMode) }
 
     /// Each of the two bays' disk state, nil when the bay is empty.
-    var bayStatuses: [DiskState?] {
-        let present = disks.presentPorts
-        return (0..<2).map { i in present.first { $0.index == i }?.state }
-    }
+    var bayStatuses: [DiskState?] { status.bays }
 
     /// Where replacing a RAID 1 drive stands, or nil when nothing needs replacing.
-    var replaceStep: ReplaceStep? {
-        computeReplaceStep(mode: caps.currentMode, volume: volumeStatus, bays: bayStatuses)
-    }
+    var replaceStep: ReplaceStep? { status.replaceStep }
 
     /// The mirrored volume's size, and the smallest drive that can replace a member.
     var volumeBytes: Double { Double(raid.volume(0).bytesPerBlock) * Double(raid.volume(0).totalBlocks) }
@@ -110,9 +114,9 @@ struct Unit: Identifiable {
     var usedBytes: Double { volumes.reduce(0) { $0 + $1.used } }
 
     // The controller never reports rebuild progress (FIRMWARE.md "Rebuild"), only the status.
-    var isBusy: Bool { raid.volume(0).state.isBusy }
+    var isBusy: Bool { status.volume.isBusy }
     /// The controller is working right now: rebuilding, migrating or verifying, not paused.
-    var isActive: Bool { raid.volume(0).state.isActive }
+    var isActive: Bool { status.volume.isActive }
 
     /// Why a mode change can't run on this unit right now, or nil.
     var modeChangeBlocker: String? {
@@ -445,11 +449,11 @@ final class AppModel: ObservableObject {
     private func trackActiveMember(_ units: [Unit]) {
         for u in units {
             let key = "activeMember." + u.id, swapKey = "memberSwap." + u.id
-            if u.caps.currentMode == 2, u.raid.volume(0).state == .online,
+            if u.status.mode == 2, u.status.volume == .online,
                u.disks.presentPorts.filter({ $0.state == .online }).count >= 2 {
                 UserDefaults.standard.removeObject(forKey: swapKey)   // back in sync: nothing to warn about
             }
-            guard let now = soleActiveMember(mode: u.caps.currentMode, volume: u.raid.volume(0).state, disks: u.disks) else { continue }
+            guard let now = soleActiveMember(u.status) else { continue }
             let previous = UserDefaults.standard.string(forKey: key)
             if isMemberSwap(previousSerial: previous, now: now, disks: u.disks) {
                 let old = u.disks.presentPorts.first { $0.serial == previous }
@@ -480,8 +484,9 @@ final class AppModel: ObservableObject {
             do {
                 let dev = try Device(path: unit.path)
                 let (caps, raid, disks) = try fetchAll(dev)
+                let status = UnitStatus(caps: caps, raid: raid, disks: disks)
                 if let problem = controllerProblem(caps: caps, expectedID: unit.id) { throw ToolError(problem) }
-                if let problem = rebuildProblem(caps: caps, raid: raid, disks: disks, source: source) { throw ToolError(problem) }
+                if let problem = rebuildProblem(status, source: source) { throw ToolError(problem) }
                 switch try performModeChange(dev: dev, bsdNames: unit.bsdNames,
                                              payload: rebuildPayload(source: source, name: caps.raidSetName, disks: disks),
                                              expecting: .rebuild(targetBay: 1 - source), expectedID: unit.id) {
@@ -704,7 +709,7 @@ final class AppModel: ObservableObject {
                                 caps: caps, raid: raid, disks: disks)
                 unit.partitions = partitions(onWholeDisk: c.bsdName)
                 // Only while a RAID 1 copy runs or is paused: 16 one-byte reads of controller RAM.
-                if caps.currentMode == 2, raid.volume(0).state.isRebuilding {
+                if unit.status.mode == 2, unit.status.volume.isRebuilding {
                     unit.rebuild = readRebuildPosition(dev: dev, caps: caps)
                 }
                 units[caps.uniqueID] = unit

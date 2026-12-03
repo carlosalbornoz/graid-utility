@@ -226,7 +226,7 @@ struct ReplaceDriveSheet: View {
         let live = liveRebuildTarget
         let confirmation = memory.rebuildConfirmation
         let matchesLive = confirmation != nil && confirmation?.target == live
-        let problem = unit.flatMap { rebuildProblem(caps: $0.caps, raid: $0.raid, disks: $0.disks, source: source) }
+        let problem = unit.flatMap { rebuildProblem($0.status, source: source) }
         if confirmation == nil {
             Button("Rebuild…") {
                 if let live { memory.rebuildConfirmation = RebuildConfirmation(target: live) }

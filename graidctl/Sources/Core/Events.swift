@@ -32,15 +32,19 @@ struct UnitSnapshot: Equatable {
     let ports: [Int: DiskState]      // bay index → disk state, present disks only
     let portModels: [Int: String]
 
-    init(id: String, name: String, caps: Capabilities, raid: RaidStatus, disks: DiskStatus) {
+    init(id: String, name: String, status: UnitStatus) {
         self.id = id
         self.name = name
-        mode = caps.currentMode
-        volume = raid.volume(0).state
+        mode = status.mode
+        volume = status.volume
         var p: [Int: DiskState] = [:], m: [Int: String] = [:]
-        for port in disks.presentPorts { p[port.index] = port.state; m[port.index] = port.model }
+        for port in status.disks.presentPorts { p[port.index] = port.state; m[port.index] = port.model }
         ports = p
         portModels = m
+    }
+
+    init(id: String, name: String, caps: Capabilities, raid: RaidStatus, disks: DiskStatus) {
+        self.init(id: id, name: name, status: UnitStatus(caps: caps, raid: raid, disks: disks))
     }
 }
 
@@ -62,8 +66,10 @@ func diffSnapshots(old: [String: UnitSnapshot], new: [String: UnitSnapshot], con
         }
         if o.volume != u.volume && u.mode != 0 {
             let from = o.volume.text, to = u.volume.text
-            if o.volume == .rebuilding && u.volume == .online {
+            if o.volume.isRebuilding && u.volume == .online {
                 ev(u, .array, .info, "Rebuild finished", "The array is online again.")
+            } else if o.volume == .rebuildingPaused && u.volume == .rebuilding {
+                ev(u, .array, .warning, "Rebuild resumed", "\(from) → \(to)")
             } else if u.volume == .rebuilding {
                 ev(u, .array, .warning, "Rebuild started", "\(from) → \(to)")
             } else if u.volume == .online {

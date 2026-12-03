@@ -59,6 +59,7 @@ func cmdStatus(device: String?, anyProtocol: Bool, verbose: Bool, json: Bool) th
     try requireRoot()
     let (dev, cand) = try pickDevice(device, anyProtocol: anyProtocol, verbose: verbose)
     let (caps, raid, disks) = try fetchAll(dev)
+    let status = UnitStatus(caps: caps, raid: raid, disks: disks)
     let vol = raid.volume(0)
 
     if json {
@@ -87,7 +88,7 @@ func cmdStatus(device: String?, anyProtocol: Bool, verbose: Bool, json: Bool) th
         statusLine = "n/a (individual disks)"
     } else {
         // No percentage: this firmware never fills TagLBA (FIRMWARE.md "Rebuild").
-        statusLine = vol.state.text
+        statusLine = status.volume.text
     }
     print("RAID Status:   \(statusLine)")
     if caps.currentMode != 0, vol.totalBlocks > 0 {
@@ -148,12 +149,13 @@ func cmdRebuild(device: String?, sourceBay: Int?, confirmed: Bool, anyProtocol: 
     let source = bay - 1
     let (dev, cand) = try pickDevice(device, anyProtocol: anyProtocol, verbose: verbose)
     let (caps, raid, disks) = try fetchAll(dev)
+    let status = UnitStatus(caps: caps, raid: raid, disks: disks)
     if let problem = controllerProblem(caps: caps) { throw ToolError(problem) }
-    if let problem = rebuildProblem(caps: caps, raid: raid, disks: disks, source: source) { throw ToolError(problem) }
+    if let problem = rebuildProblem(status, source: source) { throw ToolError(problem) }
     let present = disks.presentPorts
     let src = present.first { $0.index == source }!, dst = present.first { $0.index == 1 - source }!
 
-    print("Array:   \(caps.raidSetName.isEmpty ? "(no name)" : caps.raidSetName), Protected (RAID 1), \(raid.volume(0).state.text)")
+    print("Array:   \(caps.raidSetName.isEmpty ? "(no name)" : caps.raidSetName), Protected (RAID 1), \(status.volume.text)")
     print("Keep:    Bay \(bay)  \(src.model)  S/N \(src.serial)  \(src.state.text)")
     print("Erase:   Bay \(2 - source)  \(dst.model)  S/N \(dst.serial)  \(dst.state.text)")
     print("\nEverything on the drive in Bay \(2 - source) is overwritten with a copy of Bay \(bay).")
@@ -166,8 +168,9 @@ func cmdRebuild(device: String?, sourceBay: Int?, confirmed: Bool, anyProtocol: 
     guard readLine() == "REBUILD" else { print("Cancelled."); return }
 
     let (freshCaps, freshRaid, freshDisks) = try fetchAll(dev)
+    let freshStatus = UnitStatus(caps: freshCaps, raid: freshRaid, disks: freshDisks)
     if let problem = controllerProblem(caps: freshCaps, expectedID: caps.uniqueID) { throw ToolError(problem) }
-    if let problem = rebuildProblem(caps: freshCaps, raid: freshRaid, disks: freshDisks, source: source) { throw ToolError(problem) }
+    if let problem = rebuildProblem(freshStatus, source: source) { throw ToolError(problem) }
 
     let bsd = simulate ? [] : [cand?.bsdName ?? bsdName(dev.path)]
     switch try performModeChange(dev: dev, bsdNames: bsd,
