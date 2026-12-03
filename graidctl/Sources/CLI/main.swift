@@ -188,14 +188,15 @@ func cmdRebuild(device: String?, sourceBay: Int?, confirmed: Bool, anyProtocol: 
 func cmdWatchRAM(device: String?, interval: Double, count: Int?, dumpPorts: Bool, anyProtocol: Bool, verbose: Bool) throws {
     try requireRoot()
     if oldConfiguratorRunning() { throw ToolError(oldConfiguratorText) }
-    let (dev, _) = try pickDevice(device, anyProtocol: anyProtocol, verbose: verbose)
+    var dev: Device? = try pickDevice(device, anyProtocol: anyProtocol, verbose: verbose).0
+    var expectedID: String? = (try? dev?.execute(.capabilities)).flatMap { $0.ok ? Capabilities(raw: $0.reply).uniqueID : nil }
     let addresses = raid1WatchFields.flatMap(\.addresses)
     let clock = DateFormatter(); clock.dateFormat = "HH:mm:ss"
     print("watch-ram: read-only (GetRegister 0x50, RAM below 0xE000), every \(interval) s. Ctrl-C to stop.")
     print("Quit G-RAID Utility while this runs, so the two don't interleave commands.")
-    if dumpPorts {
+    if dumpPorts, let active = dev {
         // One-off: both port records (0xC2 bytes each from 0x0000), to find the membership field.
-        let ram = try readRAM(dev: dev, addresses: Array(0x0000..<0x0184))
+        let ram = try readRAM(dev: active, addresses: Array(0x0000..<0x0184))
         for port in 0..<2 {
             let base = port * 0xC2
             print("port \(port) record (0x\(String(format: "%04X", base))):")
@@ -206,27 +207,58 @@ func cmdWatchRAM(device: String?, interval: Double, count: Int?, dumpPorts: Bool
         }
         fflush(stdout)
     }
+
+    func rediscover(id: String) -> Device? {
+        if simulate {
+            guard !sharedSimulator.detached else { return nil }
+            let reopened = Device(simulator: sharedSimulator)
+            reopened.verbose = verbose
+            return reopened
+        }
+        guard let found = discover(anyProtocol: anyProtocol, verbose: verbose).first(where: { $0.caps?.uniqueID == id }),
+              let reopened = try? Device(path: found.candidate.rawPath) else { return nil }
+        reopened.verbose = verbose
+        return reopened
+    }
+
     var last: [String: String] = [:]
     var n = 0
     while count.map({ n < $0 }) ?? true {
         n += 1
         let now = clock.string(from: Date())
-        do {
-            let (_, raid, disks) = try fetchAll(dev)
-            let ram = try readRAM(dev: dev, addresses: addresses)
-            var fields: [(String, String)] = [("volume", raid.volume(0).state.text)]
-            for p in disks.validPorts.prefix(2) {
-                fields.append(("bay\(p.index + 1)", "\(p.state.text)/order \(String(format: "%02x", p.order))"))
+        if dev == nil, let id = expectedID {
+            if let reopened = rediscover(id: id) {
+                dev = reopened
+                print("\(now) reconnected (\(reopened.path))")
+            } else {
+                fflush(stdout)
+                if count.map({ n < $0 }) ?? true { Thread.sleep(forTimeInterval: interval) }
+                continue
             }
-            for f in raid1WatchFields { fields.append((f.name, ramFieldText(f, ram))) }
-            print("\(now) " + fields.map { "\($0.0)=\($0.1)" }.joined(separator: "  "))
-            let changed = fields.filter { last[$0.0] != nil && last[$0.0] != $0.1 }
-            if !changed.isEmpty {
-                print("\(now) CHANGED " + changed.map { "\($0.0): \(last[$0.0]!) -> \($0.1)" }.joined(separator: "; "))
+        }
+        if let active = dev {
+            do {
+                let (caps, raid, disks) = try fetchAll(active)
+                if expectedID == nil { expectedID = caps.uniqueID }
+                let ram = try readRAM(dev: active, addresses: addresses)
+                var fields: [(String, String)] = [("volume", raid.volume(0).state.text)]
+                for p in disks.validPorts.prefix(2) {
+                    fields.append(("bay\(p.index + 1)", "\(p.state.text)/order \(String(format: "%02x", p.order))"))
+                }
+                for f in raid1WatchFields { fields.append((f.name, ramFieldText(f, ram))) }
+                print("\(now) " + fields.map { "\($0.0)=\($0.1)" }.joined(separator: "  "))
+                let changed = fields.filter { last[$0.0] != nil && last[$0.0] != $0.1 }
+                if !changed.isEmpty {
+                    print("\(now) CHANGED " + changed.map { "\($0.0): \(last[$0.0]!) -> \($0.1)" }.joined(separator: "; "))
+                }
+                for (k, v) in fields { last[k] = v }
+            } catch {
+                print("\(now) ERROR \(error)")
+                if (error as? SectorReadError)?.diskGone == true, expectedID != nil {
+                    // Close the dead fd so the next tick rediscovers the enclosure by unique ID.
+                    dev = nil
+                }
             }
-            for (k, v) in fields { last[k] = v }
-        } catch {
-            print("\(now) ERROR \(error)")
         }
         fflush(stdout)
         if count.map({ n < $0 }) ?? true { Thread.sleep(forTimeInterval: interval) }
