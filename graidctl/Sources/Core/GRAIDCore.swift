@@ -1101,10 +1101,9 @@ enum ModeChangeExpectation: Equatable {
     }
 }
 
-/// Re-read controller status after a non-success ModeChange outcome (including ENXIO during the
-/// reply). Reopens by path for real devices when the old fd fails, waiting briefly for the
-/// controller to come back. Never resends ModeChange.
-private func verifyAfterModeChange(dev: Device, timeout: TimeInterval) -> (Capabilities, RaidStatus, DiskStatus)? {
+/// Re-read controller status after a non-success ModeChange reply. A real device whose fd went
+/// away is reopened by path, but only trusted when it reports `expectedID`. Never resends.
+private func verifyAfterModeChange(dev: Device, expectedID: String?, timeout: TimeInterval) -> (Capabilities, RaidStatus, DiskStatus)? {
     let deadline = Date().addingTimeInterval(timeout)
     var current: Device? = dev
     while true {
@@ -1117,12 +1116,15 @@ private func verifyAfterModeChange(dev: Device, timeout: TimeInterval) -> (Capab
             } catch {
             }
         }
-        if current == nil, dev.simulator == nil, let reopened = try? Device(path: dev.path) {
+        if current == nil, dev.simulator == nil, let expectedID, let reopened = try? Device(path: dev.path) {
             reopened.verbose = dev.verbose
             reopened.ackTimeout = dev.ackTimeout
             current = reopened
             do {
-                return try fetchAll(reopened)
+                let status = try fetchAll(reopened)
+                // After a reset the path can belong to another disk: only trust the same G-RAID.
+                if status.0.uniqueID == expectedID { return status }
+                current = nil
             } catch is SectorReadError {
                 current = nil
             } catch {
@@ -1134,37 +1136,37 @@ private func verifyAfterModeChange(dev: Device, timeout: TimeInterval) -> (Capab
 }
 
 func performModeChange(dev: Device, bsdNames: [String], payload: [UInt8],
-                       expecting: ModeChangeExpectation, verifyTimeout: TimeInterval? = nil) throws -> ModeChangeOutcome {
+                       expecting: ModeChangeExpectation, expectedID: String? = nil,
+                       verifyTimeout: TimeInterval? = nil) throws -> ModeChangeOutcome {
     if oldConfiguratorRunning() { throw ToolError(oldConfiguratorText) }
     let awake = wakeDisks(primary: dev, otherPaths: bsdNames.map { "/dev/r\($0)" })
     guard awake.contains(dev.path) else { throw ToolError("The G-RAID didn't respond after waking its disks. Nothing was changed; try again in a minute.") }
     for d in Set(bsdNames).sorted() { try unmountDisk(d) }
-    let failureAck: Ack?
-    let resetDuringReply: Bool
+    let failure: Ack
     do {
         let outcome = try dev.execute(.modeChange(payload: payload))
         if outcome.ok { return .accepted }
-        failureAck = outcome.ack
-        resetDuringReply = false
+        failure = outcome.ack
     } catch {
-        // A read error before the whole packet reached the controller means nothing was sent.
+        // The controller resets the array the moment it accepts a mode change or rebuild, so the
+        // disk can disappear before the reply is read (confirmed on hardware). A read failing
+        // after the whole packet was sent means the command was delivered. The same error before
+        // that means nothing was started.
         guard dev.sentOpcode == 0xB0, (error as? SectorReadError)?.diskGone == true else { throw error }
-        failureAck = nil
-        resetDuringReply = true
+        return .accepted
     }
     // Never resend 0xB0. Re-read the controller to decide whether the command took effect.
     let wait = verifyTimeout ?? (dev.ackTimeout.map { min($0, 2) } ?? 5)
-    guard let (caps, raid, disks) = verifyAfterModeChange(dev: dev, timeout: wait) else {
-        // The controller resets the array the moment it accepts a mode change or rebuild, so
-        // ENXIO right after sending 0xB0 followed by a bus drop counts as accepted.
-        return resetDuringReply ? .accepted : .noAck
+    if let (caps, raid, disks) = verifyAfterModeChange(dev: dev, expectedID: expectedID, timeout: wait) {
+        if expecting.matches(caps: caps, raid: raid, disks: disks) { return .accepted }
+        // Only an explicit refusal proves nothing happened. After a timeout or a reply that never
+        // settled, the controller may still apply the change, so don't call it failed.
+        if case .refused = failure {
+            let state = expecting.stateSummary(caps: caps, raid: raid, disks: disks)
+            throw ToolError("\(expecting.actionLabel) failed (\(failure)); controller reports \(state).")
+        }
     }
-    if expecting.matches(caps: caps, raid: raid, disks: disks) { return .accepted }
-    let state = expecting.stateSummary(caps: caps, raid: raid, disks: disks)
-    if let ack = failureAck {
-        throw ToolError("\(expecting.actionLabel) failed (\(ack)); controller reports \(state).")
-    }
-    throw ToolError("\(expecting.actionLabel) did not apply (controller reset during reply); controller reports \(state).")
+    return .noAck
 }
 
 // MARK: - Firmware dump (read-only)

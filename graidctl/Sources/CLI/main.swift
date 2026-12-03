@@ -131,7 +131,7 @@ func cmdSetMode(device: String?, mode: TargetMode, name: String, confirmed: Bool
 
     switch try performModeChange(dev: dev, bsdNames: bsd,
                                  payload: modeChangePayload(mode: mode, name: name, disks: freshDisks),
-                                 expecting: .modeChange(mode: mode, name: name)) {
+                                 expecting: .modeChange(mode: mode, name: name), expectedID: freshCaps.uniqueID) {
     case .accepted:
         print("Mode change accepted. The enclosure will reconnect; then format it in Disk Utility.")
     case .noAck:
@@ -172,7 +172,7 @@ func cmdRebuild(device: String?, sourceBay: Int?, confirmed: Bool, anyProtocol: 
     let bsd = simulate ? [] : [cand?.bsdName ?? bsdName(dev.path)]
     switch try performModeChange(dev: dev, bsdNames: bsd,
                                  payload: rebuildPayload(source: source, name: freshCaps.raidSetName, disks: freshDisks),
-                                 expecting: .rebuild(targetBay: 1 - source)) {
+                                 expecting: .rebuild(targetBay: 1 - source), expectedID: freshCaps.uniqueID) {
     case .accepted:
         print("Rebuild accepted. Check progress with `sudo graidctl status` or in G-RAID Utility.")
     case .noAck:

@@ -411,7 +411,7 @@ final class AppModel: ObservableObject {
                 if let problem = rebuildProblem(caps: caps, raid: raid, disks: disks, source: source) { throw ToolError(problem) }
                 switch try performModeChange(dev: dev, bsdNames: unit.bsdNames,
                                              payload: rebuildPayload(source: source, name: caps.raidSetName, disks: disks),
-                                             expecting: .rebuild(targetBay: 1 - source)) {
+                                             expecting: .rebuild(targetBay: 1 - source), expectedID: unit.id) {
                 case .accepted:
                     let report = rebuildReport(source: source, outcome: .accepted)
                     notice = Notice(.done, report.title, report.detail)
@@ -907,7 +907,7 @@ final class AppModel: ObservableObject {
                 let payload = modeChangePayload(mode: mode, name: name, disks: disks)
                 switch try performModeChange(dev: dev, bsdNames: unit.bsdNames,
                                              payload: payload,
-                                             expecting: .modeChange(mode: mode, name: name)) {
+                                             expecting: .modeChange(mode: mode, name: name), expectedID: unit.id) {
                 case .accepted:
                     if let volume {
                         waitPlan = PendingVolumePlan(

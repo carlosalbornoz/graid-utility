@@ -223,7 +223,7 @@ func selfTest() -> Bool {
     }
 
     // A rebuild whose reply is dropped and controller stops answering returns .noAck; when still
-    // answering unchanged, it throws with the controller's current state.
+    // answering unchanged, it is still no acknowledgement: only a refusal proves nothing happened.
     let quiet = ControllerSimulator()
     quiet.faults[0xB0] = [.drop]
     quiet.faults[0x11] = [.drop]
@@ -249,8 +249,8 @@ func selfTest() -> Bool {
                                   payload: rebuildPayload(source: 0, name: "G-RAID", disks: qDisks),
                                   expecting: .rebuild(targetBay: 1))
     } catch { qAliveErr = "\(error)" }
-    check("rebuild: dropped reply verified unchanged throws with current state",
-          qAliveErr?.contains("0xF2") == true && qAliveErr?.contains("Online") == true)
+    check("rebuild: dropped reply verified unchanged is no acknowledgement, not a failure",
+          qAliveErr == nil && quiet.executedOpcodes.filter { $0 == 0xB0 }.count == 0)
     let startedReport = rebuildReport(source: 0, outcome: .accepted)
     check("rebuild: an accepted rebuild is reported as started", startedReport.started && startedReport.title == "Rebuild started")
 
