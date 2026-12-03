@@ -117,16 +117,20 @@ func cmdSetMode(device: String?, mode: TargetMode, name: String, confirmed: Bool
     print("Type ERASE to continue: ", terminator: "")
     guard readLine() == "ERASE" else { print("Cancelled."); return }
 
+    let (freshCaps, _, freshDisks) = try fetchAll(dev)
+    if let problem = controllerProblem(caps: freshCaps, expectedID: caps.uniqueID) { throw ToolError(problem) }
+    if let problem = modeChangeProblem(mode: mode, name: name, disks: freshDisks) { throw ToolError(problem) }
+
     // Individual mode exposes one disk per bay, all on the same controller.
     // The simulator has no disks to unmount, and a simulated run must not probe the real ones.
     var bsd: [String] = []
     if !simulate {
         bsd = [cand?.bsdName ?? bsdName(dev.path)]
-        bsd += discover(anyProtocol: anyProtocol, verbose: false).filter { $0.caps?.uniqueID == caps.uniqueID }.map { $0.candidate.bsdName }
+        bsd += discover(anyProtocol: anyProtocol, verbose: false).filter { $0.caps?.uniqueID == freshCaps.uniqueID }.map { $0.candidate.bsdName }
     }
 
     switch try performModeChange(dev: dev, bsdNames: bsd,
-                                 payload: modeChangePayload(mode: mode, name: name, disks: disks),
+                                 payload: modeChangePayload(mode: mode, name: name, disks: freshDisks),
                                  expecting: .modeChange(mode: mode, name: name)) {
     case .accepted:
         print("Mode change accepted. The enclosure will reconnect; then format it in Disk Utility.")
@@ -161,9 +165,13 @@ func cmdRebuild(device: String?, sourceBay: Int?, confirmed: Bool, anyProtocol: 
     print("Type REBUILD to continue: ", terminator: "")
     guard readLine() == "REBUILD" else { print("Cancelled."); return }
 
+    let (freshCaps, freshRaid, freshDisks) = try fetchAll(dev)
+    if let problem = controllerProblem(caps: freshCaps, expectedID: caps.uniqueID) { throw ToolError(problem) }
+    if let problem = rebuildProblem(caps: freshCaps, raid: freshRaid, disks: freshDisks, source: source) { throw ToolError(problem) }
+
     let bsd = simulate ? [] : [cand?.bsdName ?? bsdName(dev.path)]
     switch try performModeChange(dev: dev, bsdNames: bsd,
-                                 payload: rebuildPayload(source: source, name: caps.raidSetName, disks: disks),
+                                 payload: rebuildPayload(source: source, name: freshCaps.raidSetName, disks: freshDisks),
                                  expecting: .rebuild(targetBay: 1 - source)) {
     case .accepted:
         print("Rebuild accepted. Check progress with `sudo graidctl status` or in G-RAID Utility.")
