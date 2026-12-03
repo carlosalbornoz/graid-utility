@@ -16,8 +16,12 @@ final class SetupState: ObservableObject {
     @Published var oldRunning = false
     /// Set after Move to Trash, so the checklist can say it's done.
     @Published var oldTrashed = false
+    /// Prevents double-clicking Move to Trash from starting two recycle calls.
+    @Published var trashingOld = false
     @Published var openedPrivacySettings = false
-    @Published var problem: String?
+    @Published var trashProblem: String?
+    @Published var reopenProblem: String?
+    @Published var loginProblem: String?
     /// The old-app bar was closed for this session.
     @Published var oldBarDismissed = false
     /// Off in tests/render_previews.sh, which sets the state by hand.
@@ -84,21 +88,26 @@ final class SetupState: ObservableObject {
     var keepOld: Bool { UserDefaults.standard.bool(forKey: Pref.keepOldConfigurator) }
 
     func keepOldConfigurator() {
+        trashProblem = nil
         UserDefaults.standard.set(true, forKey: Pref.keepOldConfigurator)
         objectWillChange.send()
     }
 
     /// Quits it if it's open, then moves every copy to the Trash (the user can put it back).
     func trashOldConfigurator() {
-        problem = nil
+        guard !trashingOld else { return }
+        trashProblem = nil
+        let urls = oldCopies
+        guard !urls.isEmpty else { return }
+        trashingOld = true
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: oldConfiguratorBundleID)
         running.forEach { $0.terminate() }
-        let urls = oldCopies
         DispatchQueue.main.asyncAfter(deadline: .now() + (running.isEmpty ? 0 : 1.5)) {
             NSWorkspace.shared.recycle(urls) { _, error in
                 Task { @MainActor in
                     let s = SetupState.shared
-                    if let error { s.problem = "Couldn't move the old Configurator to the Trash: \(error.localizedDescription)" }
+                    s.trashingOld = false
+                    if let error { s.trashProblem = error.localizedDescription }
                     else { s.oldTrashed = true }
                     s.refreshOldApp()
                 }
@@ -120,8 +129,9 @@ final class SetupState: ObservableObject {
     /// macOS applies Full Disk Access when an app starts, so after switching it on the app
     /// opens itself again.
     func reopen() {
+        reopenProblem = nil
         guard Self.openAgainAfterExit() else {
-            problem = "Couldn't reopen G-RAID Utility. Quit it and open it again so Full Disk Access takes effect."
+            reopenProblem = "Couldn't reopen G-RAID Utility. Quit it and open it again so Full Disk Access takes effect."
             return
         }
         NSApp.terminate(nil)
@@ -201,7 +211,7 @@ struct SetupView: View {
                 }
                 .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color(nsColor: .separatorColor)))
-                if let p = setup.problem {
+                if let p = setupProblem {
                     Label(p, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
                 }
                 HStack {
@@ -220,6 +230,11 @@ struct SetupView: View {
         .padding(.horizontal, 40).padding(.top, 34)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear { setup.refresh() }
+    }
+
+    private var setupProblem: String? {
+        if let err = setup.trashProblem { return "Couldn't move the old Configurator to the Trash: \(err)" }
+        return setup.reopenProblem ?? setup.loginProblem
     }
 
     // Full Disk Access
@@ -250,7 +265,11 @@ struct SetupView: View {
                          detail: "G-RAID with Thunderbolt Configurator is \(setup.oldRunning ? "open, and it's " : "")\(setup.oldPlaces). G-RAID Utility replaces it, and both apps talking to the controller at once can mix up its commands.") {
                     HStack {
                         Button("Keep") { setup.keepOldConfigurator() }
-                        Button(setup.oldRunning ? "Quit and Move to Trash" : "Move to Trash") { setup.trashOldConfigurator() }
+                            .disabled(setup.trashingOld)
+                        Button(setup.trashingOld ? "Moving to Trash…" : (setup.oldRunning ? "Quit and Move to Trash" : "Move to Trash")) {
+                            setup.trashOldConfigurator()
+                        }
+                        .disabled(setup.trashingOld)
                     }
                 }
             }
@@ -306,11 +325,12 @@ struct SetupView: View {
                  detail: "A menu bar icon, and a notification if a drive fails or goes missing. Opens at login.") {
             // Acts only on the user's click, not when Settings changes the same preference.
             Toggle("Watch in the background", isOn: Binding(get: { monitor }, set: { on in
+                setup.loginProblem = nil
                 if let e = LoginItem.set(on) {
-                    setup.problem = "Couldn't change the login item: \(e)"
+                    setup.loginProblem = "Couldn't change the login item: \(e)"
                     return   // leave the switch as it was: the login item didn't change
                 } else if on && LoginItem.needsApproval {
-                    setup.problem = "Allow G-RAID Utility in System Settings › General › Login Items so it opens at login."
+                    setup.loginProblem = "Allow G-RAID Utility in System Settings › General › Login Items so it opens at login."
                 }
                 monitor = on
                 if on { Notifier.requestPermission() }
@@ -374,7 +394,7 @@ struct FullDiskAccessView: View {
             if setup.fullDiskAccess {
                 Text("Full Disk Access is on. macOS applies it when G-RAID Utility starts, so reopen the app to read the G-RAID.")
                     .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 460)
-                if let p = setup.problem {
+                if let p = setup.reopenProblem {
                     Label(p, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
                         .multilineTextAlignment(.center).frame(maxWidth: 460)
                 }
@@ -418,21 +438,44 @@ struct SettingsToggleSketch: View {
 struct OldConfiguratorBar: View {
     @ObservedObject var setup = SetupState.shared
     var body: some View {
-        NoticeBar(notice: setup.oldRunning
-                    ? Notice(.problem, "The old G-RAID Configurator is open",
-                             "Both apps talking to the controller at once can mix up its commands. Quit it while you use G-RAID Utility.")
-                    : Notice(.problem, "The old G-RAID Configurator is still on this Mac",
-                             "It's \(setup.oldPlaces). G-RAID Utility replaces it, and both apps talking to the controller at once can mix up its commands."),
-                  action: setup.oldRunning ? ("Quit It", { setup.quitOldConfigurator() })
-                                           : ("Move to Trash", { setup.trashOldConfigurator() }),
-                  dismiss: { if !setup.oldRunning { setup.keepOldConfigurator() }; setup.oldBarDismissed = true })
+        NoticeBar(notice: notice, action: action, actionDisabled: setup.trashingOld, dismiss: dismissAction)
+    }
+
+    private var notice: Notice {
+        if setup.oldRunning {
+            return Notice(.problem, "The old G-RAID Configurator is open",
+                          "Both apps talking to the controller at once can mix up its commands. Quit it while you use G-RAID Utility.")
+        }
+        if let error = setup.trashProblem {
+            return Notice(.problem, "Couldn't move the old Configurator to the Trash", error)
+        }
+        return Notice(.problem, "The old G-RAID Configurator is still on this Mac",
+                      "It's \(setup.oldPlaces). G-RAID Utility replaces it, and both apps talking to the controller at once can mix up its commands.")
+    }
+
+    private var action: (String, () -> Void)? {
+        if setup.oldRunning { return ("Quit It", { setup.quitOldConfigurator() }) }
+        if setup.trashingOld { return ("Moving to Trash…", {}) }
+        guard !setup.oldCopies.isEmpty else { return nil }
+        return (setup.trashProblem == nil ? "Move to Trash" : "Try Again", { setup.trashOldConfigurator() })
+    }
+
+    private var dismissAction: (() -> Void)? {
+        // Never hide for the session while the old app is still running.
+        guard !setup.oldRunning else { return nil }
+        return {
+            setup.trashProblem = nil
+            if !setup.oldCopies.isEmpty { setup.keepOldConfigurator() }
+            setup.oldBarDismissed = true
+        }
     }
 
     /// Whether the bar belongs on screen now.
     @MainActor static var shouldShow: Bool {
         let s = SetupState.shared
+        if s.oldRunning { return true }
         if s.oldBarDismissed { return false }
-        return s.oldRunning || (!s.oldCopies.isEmpty && !s.keepOld)
+        return s.trashProblem != nil || (!s.oldCopies.isEmpty && !s.keepOld)
     }
 }
 

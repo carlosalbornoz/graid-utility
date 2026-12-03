@@ -1525,7 +1525,8 @@ struct Notice: Equatable {
 struct NoticeBar: View {
     let notice: Notice
     var action: (String, () -> Void)? = nil
-    let dismiss: () -> Void
+    var actionDisabled = false
+    var dismiss: (() -> Void)? = nil
 
     private var symbol: String {
         switch notice.tone {
@@ -1555,14 +1556,16 @@ struct NoticeBar: View {
             .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)
             Spacer(minLength: 16)
-            if let action { Button(action.0, action: action.1) }
-            Button(action: dismiss) {
-                Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).frame(width: 22, height: 22)
+            if let action { Button(action.0, action: action.1).disabled(actionDisabled) }
+            if let dismiss {
+                Button(action: dismiss) {
+                    Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).frame(width: 22, height: 22)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("Dismiss")
+                .accessibilityLabel("Dismiss")
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .help("Dismiss")
-            .accessibilityLabel("Dismiss")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
