@@ -330,7 +330,6 @@ the audit (nothing was built), so run them once **before** patching to establish
 - `graidctl/tools/` reviewed in the 2026-12-03 audit (§9 N2 and artwork notes).
 - `graidctl/mockups/*.swift` — not shipped, not reviewed.
 - No TSan / dynamic sheet-dismissal observation on multi-unit hardware (still off-limits).
-- `fb-post-assets/` (untracked) is WIP social material, not code — out of scope.
 
 ## 8. Suggested skills for the next agent
 
