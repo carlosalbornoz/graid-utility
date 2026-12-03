@@ -54,5 +54,15 @@ refuses "option without a value" "--name needs a value" set-mode raid1 --simulat
 refuses "bad number" "--from needs" rebuild --from two --simulate
 refuses "unknown command" "unknown command" frobnicate
 refuses "firmware-dump: bad size" "--size must be a multiple" firmware-dump --simulate --size 100
+if out=$("$G" firmware-dump --help 2>&1); then
+  has "firmware-dump --help prints help" "firmware-dump [file]" "$out"
+else
+  fail "firmware-dump --help (exited non-zero)"
+fi
+if out=$("$G" firmware-dump -h 2>&1); then
+  has "firmware-dump -h prints help" "USAGE" "$out"
+else
+  fail "firmware-dump -h (exited non-zero)"
+fi
 
 if [ "$fails" -eq 0 ]; then echo "PASS end-to-end"; else echo "FAIL end-to-end: $fails failed"; exit 1; fi

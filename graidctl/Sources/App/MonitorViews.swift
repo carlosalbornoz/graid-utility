@@ -59,7 +59,8 @@ struct SettingsView: View {
                 Toggle("Monitor in the background", isOn: Binding(get: { monitor }, set: { on in
                     if let e = LoginItem.set(on) {
                         svc.error = "Couldn't change the login item: \(e)"
-                        if on { svc.reload(); return }   // stays off: it wouldn't open at login
+                        svc.reload()
+                        return   // leave the switch as it was: the login item didn't change
                     }
                     monitor = on
                     if on { Notifier.requestPermission() }

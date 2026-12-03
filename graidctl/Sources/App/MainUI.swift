@@ -496,17 +496,19 @@ struct ArrayTab: View {
                         Spacer(minLength: 12)
                         Button(guide.title) { sheet.replaceOpen = true }
                             .help(guide.help)
-                            // Its own anchor: two sheets on one view don't both present on older macOS.
-                            .sheet(isPresented: $sheet.replaceOpen) {
-                                ReplaceDriveSheet(unitID: unit.id) { sheet.replaceOpen = false }.environmentObject(model)
-                                    .id(unit.id)
-                            }
                     }
                 }
             }
 
             // The enclosure frame is the container; no panel around it.
+            // The sheet stays on the bays, which remain on screen while the guide button does not
+            // (the drive is being checked, or the copy has finished). Its own anchor: two sheets
+            // on one view don't both present on older macOS.
             DriveBays(unit: unit)
+                .sheet(isPresented: $sheet.replaceOpen) {
+                    ReplaceDriveSheet(unitID: unit.id) { sheet.replaceOpen = false }.environmentObject(model)
+                        .id(unit.id)
+                }
 
         }
         .sheet(isPresented: $sheet.open) {

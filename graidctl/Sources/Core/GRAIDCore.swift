@@ -196,6 +196,32 @@ let separatorLBA: UInt32 = 0x5FFF
 let ackLBA: UInt32 = 0x11
 let sectorSize = 512
 
+/// A failed read of one sector. Callers decide by `code` (the errno, 0 for a short read), not
+/// by the message.
+struct SectorReadError: Error, CustomStringConvertible {
+    let lba: UInt32
+    let code: Int32
+    var description: String {
+        "read of sector \(String(format: "0x%X", lba)) failed: \(code != 0 ? String(cString: strerror(code)) : "short read")"
+    }
+    /// The disk is gone ("Device not configured"), as when the controller resets the array.
+    var diskGone: Bool { code == ENXIO }
+}
+
+/// A raw disk node that couldn't be opened. `code` is the errno.
+struct DeviceOpenError: Error, CustomStringConvertible {
+    let path: String
+    let code: Int32
+    var description: String {
+        var msg = "cannot open \(path): \(String(cString: strerror(code)))"
+        if code == EACCES { msg += " (run with sudo)" }
+        if code == EPERM { msg += " (macOS needs Full Disk Access for the app running this)" }
+        return msg
+    }
+    /// macOS refused for lack of Full Disk Access, though the permissions allow reading.
+    var needsFullDiskAccess: Bool { code == EPERM }
+}
+
 // MARK: - Device I/O
 
 final class Device {
@@ -213,23 +239,20 @@ final class Device {
         self.simulator = simulator
         var p: UnsafeMutableRawPointer?
         posix_memalign(&p, 4096, 4096)
-        buf = p!
+        buf = p!   // test-only init: nothing to throw to if the allocation fails
     }
 
     init(path: String) throws {
         self.path = path
         simulator = nil
         fd = open(path, O_RDONLY)
-        if fd < 0 {
-            let e = errno
-            var msg = "cannot open \(path): \(String(cString: strerror(e)))"
-            if e == EACCES { msg += " (run with sudo)" }
-            if e == EPERM { msg += " (macOS needs Full Disk Access for the app running this)" }
-            throw ToolError(msg)
-        }
+        if fd < 0 { throw DeviceOpenError(path: path, code: errno) }
         var p: UnsafeMutableRawPointer?
-        posix_memalign(&p, 4096, 4096)
-        buf = p!
+        guard posix_memalign(&p, 4096, 4096) == 0, let aligned = p else {
+            close(fd)
+            throw ToolError("out of memory")
+        }
+        buf = aligned
         // Raw devices need block-aligned I/O. The protocol uses 512-byte sectors.
         var bs: UInt32 = 0
         let DKIOCGETBLOCKSIZE: UInt = 0x4004_6418
@@ -243,13 +266,14 @@ final class Device {
 
     func readSector(_ lba: UInt32) throws {
         if let sim = simulator {
+            // The simulated disk gone mid-handshake reports what a pread on the detached
+            // node reports: ENXIO, "Device not configured".
+            if sim.detached { throw SectorReadError(lba: lba, code: ENXIO) }
             sim.read(lba).withUnsafeBytes { buf.copyMemory(from: $0.baseAddress!, byteCount: sectorSize) }
             return
         }
         let n = pread(fd, buf, sectorSize, off_t(lba) * off_t(sectorSize))
-        if n != sectorSize {
-            throw ToolError("read of sector \(String(format: "0x%X", lba)) failed: \(n < 0 ? String(cString: strerror(errno)) : "short read")")
-        }
+        if n != sectorSize { throw SectorReadError(lba: lba, code: n < 0 ? errno : 0) }
     }
 
     var sector: [UInt8] { Array(UnsafeRawBufferPointer(start: buf, count: sectorSize)) }
@@ -299,9 +323,12 @@ final class Device {
     /// Last ack sector per opcode, for diagnostics.
     var lastAcks: [UInt8: [UInt8]] = [:]
 
-    /// The opcode of the last command whose whole packet reached the controller. An error
-    /// thrown after that came from reading the reply, not from sending.
+    /// The opcode whose whole packet reached the controller in the latest attempt of `execute`,
+    /// or nil while that attempt hasn't finished sending. So when `execute` throws, a non-nil
+    /// value means the error came from reading the reply to a command that was delivered.
     private(set) var sentOpcode: UInt8?
+    /// Self-test shortens the ack wait. Nil uses the command's own timeout.
+    var ackTimeout: TimeInterval?
 
     /// Send a command and wait for a final ack. Retries up to 3 times like the original
     /// app, but stops early on a timeout (0xF2), as the app does.
@@ -315,17 +342,22 @@ final class Device {
         let echo = Array(cmd.crcInput.prefix(16))
         var last: UInt8 = 0xFF
         let grace: TimeInterval = cmd.replyLength > 0 ? 1.0 : 0.3
+        let limit = ackTimeout ?? cmd.timeout
         for _ in 0..<3 {
+            // Per attempt: an earlier attempt the controller refused says nothing about whether
+            // this one reached it. A read failing before this attempt's packet is fully sent
+            // must not look like a delivered command (see performModeChange).
+            sentOpcode = nil
             try readSector(ackLBA)
             let baseline = sector
             try send(cmd)
             sentOpcode = cmd.command[0]
-            var (st, sec) = try readAck(timeout: cmd.timeout, echo: echo, baseline: baseline, unchangedGrace: grace)
+            var (st, sec) = try readAck(timeout: limit, echo: echo, baseline: baseline, unchangedGrace: grace)
             // "In process": keep reading the ack sector until it settles.
-            let settle = Date().addingTimeInterval(cmd.timeout)
+            let settle = Date().addingTimeInterval(limit)
             while st == 0x10 && Date() < settle {
                 usleep(50_000)
-                (st, sec) = try readAck(timeout: cmd.timeout, echo: echo, baseline: sec, unchangedGrace: 0)
+                (st, sec) = try readAck(timeout: limit, echo: echo, baseline: sec, unchangedGrace: 0)
             }
             lastAcks[cmd.command[0]] = sec
             if verbose { print("  <- status \(hex(st)) \(ackText(st))\(sec == baseline ? " (sector unchanged)" : "")") }
@@ -889,6 +921,25 @@ func unmountDisk(_ bsd: String) throws {
 
 enum ModeChangeOutcome { case accepted, noAck }
 
+/// What to tell the user after a rebuild command. `.noAck` did not start a copy: the controller
+/// never confirmed the command, so it must not be reported as "Rebuild started".
+struct RebuildReport: Equatable {
+    var started: Bool
+    var title: String
+    var detail: String
+}
+
+func rebuildReport(source: Int, outcome: ModeChangeOutcome) -> RebuildReport {
+    switch outcome {
+    case .accepted:
+        return RebuildReport(started: true, title: "Rebuild started",
+                             detail: "The G-RAID copies Bay \(source + 1) onto Bay \(2 - source). It reconnects in a few seconds, then copies by itself.")
+    case .noAck:
+        return RebuildReport(started: false, title: "No acknowledgement from the G-RAID",
+                             detail: "The rebuild may not have started. Wait about 30 seconds, then check whether the copy is running.")
+    }
+}
+
 /// Unmounts every disk on the controller, then sends ModeChange.
 /// Running copies of the 2017 Configurator. It talks to the same control sectors, so two
 /// programs at once could interleave commands. Matched by executable path (no AppKit needed).
@@ -933,11 +984,22 @@ func performModeChange(dev: Device, bsdNames: [String], payload: [UInt8]) throws
     let awake = wakeDisks(primary: dev, otherPaths: bsdNames.map { "/dev/r\($0)" })
     guard awake.contains(dev.path) else { throw ToolError("The G-RAID didn't respond after waking its disks. Nothing was changed; try again in a minute.") }
     for d in Set(bsdNames).sorted() { try unmountDisk(d) }
-    let (st, _) = try dev.execute(.modeChange(payload: payload))
-    switch st {
+    let outcome: (status: UInt8, reply: [UInt8])
+    do {
+        outcome = try dev.execute(.modeChange(payload: payload))
+    } catch {
+        // The controller resets the array the moment it accepts a mode change (or a rebuild,
+        // which is a mode-change payload), so the disk can disappear before the reply is read.
+        // A read failing after the whole packet was sent (sentOpcode) therefore means the
+        // command was delivered, not that it failed. The same error before that — the disk
+        // went away on its own — means nothing was started.
+        guard dev.sentOpcode == 0xB0, (error as? SectorReadError)?.diskGone == true else { throw error }
+        return .accepted
+    }
+    switch outcome.status {
     case 0x00, 0x20: return .accepted
     case 0xF2: return .noAck
-    default: throw ToolError("Mode change failed: \(hex(st)) \(ackText(st))")
+    default: throw ToolError("Mode change failed: \(hex(outcome.status)) \(ackText(outcome.status))")
     }
 }
 

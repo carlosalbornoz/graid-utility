@@ -391,6 +391,7 @@ OPTIONS
 do {
     let a = try Arguments(Array(CommandLine.arguments.dropFirst()))
     simulate = a.simulate
+    if asksForHelp(a.positional) { print(usage); exit(0) }
     guard let sub = a.command else { print(usage); exit(0) }
     let rest = a.rest
     switch sub {

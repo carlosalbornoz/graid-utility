@@ -8,7 +8,7 @@ import SwiftUI
 
 enum DiskOps {
     private final class Op {
-        let session = DASessionCreate(kCFAllocatorDefault)!
+        let session: DASession
         /// Called once with nil on success or why it failed. Main thread only.
         var done: ((String?) -> Void)?
         func finish(_ result: String?) {
@@ -16,8 +16,35 @@ enum DiskOps {
             done = nil
             d?(result)
         }
-        init() { DASessionScheduleWithRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) }
+        init(session: DASession) {
+            self.session = session
+            DASessionScheduleWithRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+        }
         deinit { DASessionUnscheduleFromRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) }
+    }
+
+    /// Operations waiting on DiskArbitration, keyed by the integer passed as the callback context.
+    /// The context is not a retained object. If the callback never runs, the timeout removes the
+    /// entry and the operation is released.
+    private static let inflightLock = NSLock()
+    private static var inflight: [UInt: Op] = [:]
+    private static var nextInflight: UInt = 1
+
+    private static func begin(_ op: Op) -> UInt {
+        inflightLock.lock()
+        defer { inflightLock.unlock() }
+        let id = nextInflight
+        nextInflight &+= 1
+        if nextInflight == 0 { nextInflight = 1 }
+        inflight[id] = op
+        return id
+    }
+
+    /// The callback and the timeout both call this. Only the first gets the operation.
+    private static func end(_ id: UInt) -> Op? {
+        inflightLock.lock()
+        defer { inflightLock.unlock() }
+        return inflight.removeValue(forKey: id)
     }
 
     /// DiskArbitration refuses some partitions (EFI) to anyone but an administrator.
@@ -55,21 +82,22 @@ enum DiskOps {
 
     @MainActor
     private static func run(_ bsd: String, _ start: (DADisk, UnsafeMutableRawPointer) -> Void) async -> String? {
-        let op = Op()
+        guard let session = DASessionCreate(kCFAllocatorDefault) else { return "Couldn't ask macOS about this disk." }
+        let op = Op(session: session)
         guard let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, op.session, bsd) else { return "\(bsd) is no longer connected." }
         return await withCheckedContinuation { (c: CheckedContinuation<String?, Never>) in
             op.done = { c.resume(returning: $0) }
-            start(disk, Unmanaged.passRetained(op).toOpaque())
+            let id = begin(op)
+            start(disk, UnsafeMutableRawPointer(bitPattern: id)!)
             // If the answer never comes (the disk arbitration service restarted, say), stop
-            // waiting rather than leave the app "working" until it's reopened. The request holds
-            // the operation until its callback runs; once that has happened this does nothing.
-            DispatchQueue.main.asyncAfter(deadline: .now() + timeLimit) { [weak op] in op?.finish(timedOutText) }
+            // waiting and drop the operation. A callback that arrives later finds nothing to finish.
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeLimit) { end(id)?.finish(timedOutText) }
         }
     }
 
     private static let callback: DADiskUnmountCallback = { _, dissenter, ctx in
-        let op = Unmanaged<Op>.fromOpaque(ctx!).takeRetainedValue()
-        op.finish(dissenter.map(describe))
+        guard let ctx else { return }
+        end(UInt(bitPattern: ctx))?.finish(dissenter.map(describe))
     }
 
     /// Unmount every volume on the whole disk. Returns nil on success, or why it failed.
@@ -229,6 +257,7 @@ struct SpeedSample: Equatable {
 }
 
 /// Writes then reads a temporary file with the cache bypassed (F_NOCACHE), then deletes it.
+/// The test object stays alive until the benchmark finishes, so the window can close mid-run.
 /// Each phase reports its own progress, a speed sample about four times a second, and its
 /// average when it finishes.
 final class SpeedTest: ObservableObject {
@@ -248,10 +277,24 @@ final class SpeedTest: ObservableObject {
     let volume: MountedVolume
     /// Called with write MB/s, read MB/s and the test size in GB when a test completes.
     var onFinish: ((Double, Double, Int) -> Void)?
+    // Read on the benchmark thread, written on the main thread.
+    private let cancelLock = NSLock()
     private var cancelled = false
     private static let interval = 0.25
 
     init(volume: MountedVolume) { self.volume = volume }
+
+    private func setCancelled(_ value: Bool) {
+        cancelLock.lock()
+        cancelled = value
+        cancelLock.unlock()
+    }
+
+    private func wasCancelled() -> Bool {
+        cancelLock.lock()
+        defer { cancelLock.unlock() }
+        return cancelled
+    }
 
     /// nil when the volume's free space can't be read.
     var freeBytes: Double? {
@@ -261,10 +304,10 @@ final class SpeedTest: ObservableObject {
     var enoughSpace: Bool { freeBytes.map { $0 > Double(sizeGB) * 1.1e9 + 1e9 } ?? true }
     var running: Bool { stage == .writing || stage == .reading }
 
-    func cancel() { cancelled = true }
+    func cancel() { setCancelled(true) }
 
     func start() {
-        cancelled = false
+        setCancelled(false)
         writeMBps = nil; readMBps = nil; liveMBps = nil
         writeProgress = 0; readProgress = 0
         writeSamples = []; readSamples = []
@@ -285,7 +328,7 @@ final class SpeedTest: ObservableObject {
                 var last = Date()
                 var smooth: Double?
                 while done < total {
-                    if cancelled { finish(.cancelled); return nil }
+                    if wasCancelled() { finish(.cancelled); return nil }
                     let n = phase == .write ? write(fd, buf, min(chunk, total - done)) : read(fd, buf, min(chunk, total - done))
                     if n < 0 || (n == 0 && phase == .write) {
                         finish(.failed("\(phase == .write ? "Writing" : "Reading") failed: \(String(cString: strerror(errno))).")); return nil

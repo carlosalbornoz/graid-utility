@@ -120,19 +120,28 @@ final class SetupState: ObservableObject {
     /// macOS applies Full Disk Access when an app starts, so after switching it on the app
     /// opens itself again.
     func reopen() {
-        Self.openAgainAfterExit()
+        guard Self.openAgainAfterExit() else {
+            problem = "Couldn't reopen G-RAID Utility. Quit it and open it again so Full Disk Access takes effect."
+            return
+        }
         NSApp.terminate(nil)
     }
 
     /// Starts a small shell that waits for this process to exit, then opens the app again.
     /// Waiting on the process (not a fixed delay) matters: `open` on an app that is still
-    /// quitting just activates the dying copy.
-    nonisolated static func openAgainAfterExit() {
+    /// quitting just activates the dying copy. False when that shell could not be started.
+    @discardableResult
+    nonisolated static func openAgainAfterExit() -> Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$0\"",
                        Bundle.main.bundlePath, String(getpid())]
-        try? p.run()
+        do {
+            try p.run()
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// System Settings' Quit & Reopen (after a Full Disk Access change) quits the app but
@@ -299,7 +308,7 @@ struct SetupView: View {
             Toggle("Watch in the background", isOn: Binding(get: { monitor }, set: { on in
                 if let e = LoginItem.set(on) {
                     setup.problem = "Couldn't change the login item: \(e)"
-                    if on { return }   // stays off: it wouldn't open at login
+                    return   // leave the switch as it was: the login item didn't change
                 } else if on && LoginItem.needsApproval {
                     setup.problem = "Allow G-RAID Utility in System Settings › General › Login Items so it opens at login."
                 }
@@ -365,6 +374,10 @@ struct FullDiskAccessView: View {
             if setup.fullDiskAccess {
                 Text("Full Disk Access is on. macOS applies it when G-RAID Utility starts, so reopen the app to read the G-RAID.")
                     .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 460)
+                if let p = setup.problem {
+                    Label(p, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                        .multilineTextAlignment(.center).frame(maxWidth: 460)
+                }
                 Button("Reopen G-RAID Utility") { setup.reopen() }
                     .controlSize(.large).keyboardShortcut(.defaultAction)
             } else {

@@ -64,6 +64,12 @@ struct Arguments: Equatable {
     }
 }
 
+/// True when the line is asking for help, including `-h` / `--help` after a subcommand.
+/// `firmware-dump --help` is help, not a path to write the dump to.
+func asksForHelp(_ positional: [String]) -> Bool {
+    positional.contains("-h") || positional.contains("--help") || positional.first == "help"
+}
+
 /// "0x1F000" or "126976".
 func parseSize(_ s: String) -> UInt32? {
     let hex = s.hasPrefix("0x") || s.hasPrefix("0X")

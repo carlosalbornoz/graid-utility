@@ -13,6 +13,17 @@ COMMIT=$(git rev-parse --short HEAD)
 if [ -n "$(git status --porcelain -- .)" ]; then
   echo "Note: uncommitted changes in graidctl/ are not in this release (building $COMMIT)."
 fi
+# build.sh falls back to an ad-hoc signature when this identity is missing. Ad-hoc passes
+# `codesign --verify` but changes every build, so Full Disk Access would not survive it.
+IDENTITY=$(sed -n 's/^IDENTITY="\(.*\)"/\1/p' build.sh)
+if [ -z "$IDENTITY" ]; then
+  echo "Refusing to release: build.sh does not name a signing identity."
+  exit 1
+fi
+if ! security find-identity -p codesigning 2>/dev/null | grep -q "\"$IDENTITY\""; then
+  echo "Refusing to release: signing identity \"$IDENTITY\" is not in the keychain. Ad-hoc signatures are not released."
+  exit 1
+fi
 
 WORK=$(mktemp -d -t graid-release)
 trap 'rm -rf "$WORK"' EXIT
@@ -22,7 +33,9 @@ for f in $ARTWORK; do
   [ -e "Resources/$f" ] || { echo "Missing Resources/$f: run tools/fetch-artwork.sh first."; exit 1; }
   cp "Resources/$f" "$WORK/graidctl/Resources/"
 done
-(cd "$WORK/graidctl" && ./build.sh >/dev/null && build/graidctl selftest >/dev/null && tests/fake_device.sh >/dev/null)
+# GRAIDCTL is forced to the binary just built. A value inherited from the environment would
+# test some other graidctl than the one being packaged.
+(cd "$WORK/graidctl" && ./build.sh >/dev/null && build/graidctl selftest >/dev/null && unset GRAIDCTL && GRAIDCTL="$(pwd)/build/graidctl" tests/fake_device.sh >/dev/null)
 echo "Built and tested $COMMIT (version $VERSION)"
 
 APP="$WORK/graidctl/build/G-RAID Utility.app"
@@ -32,6 +45,19 @@ if [ -n "$EXTRA" ]; then
   echo "Refusing to package: unexpected resources in the app:"; echo "$EXTRA"; exit 1
 fi
 codesign --verify --strict "$APP"
+# -dvvv is what prints Authority=. -dv does not, so it cannot tell a real identity from a bare signature.
+sig=$(codesign -dvvv "$APP" 2>&1) || { echo "Refusing to release: codesign could not describe $APP."; exit 1; }
+case "$sig" in
+  *Signature=adhoc*)
+    echo "Refusing to release: $APP is signed ad-hoc."
+    exit 1
+    ;;
+esac
+if ! printf '%s\n' "$sig" | grep -q "Authority=$IDENTITY"; then
+  echo "Refusing to release: $APP is not signed by \"$IDENTITY\"."
+  printf '%s\n' "$sig"
+  exit 1
+fi
 
 OUT=build/release
 rm -rf "$OUT"; mkdir -p "$OUT"

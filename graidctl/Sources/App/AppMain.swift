@@ -113,7 +113,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func handleQuit(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
-        if SetupState.quitCameFromSystemSettings(event) { SetupState.openAgainAfterExit() }
+        if SetupState.quitCameFromSystemSettings(event), !SetupState.openAgainAfterExit() {
+            let alert = NSAlert()
+            alert.messageText = "G-RAID Utility couldn't reopen itself"
+            alert.informativeText = "Full Disk Access applies the next time it starts. Open G-RAID Utility again from the Applications folder."
+            alert.runModal()
+        }
         NSApp.terminate(nil)
     }
 

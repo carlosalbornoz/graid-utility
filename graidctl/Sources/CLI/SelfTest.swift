@@ -84,9 +84,79 @@ func selfTest() -> Bool {
             check("simulator: now RAID 1 named MIRROR", c4.currentMode == 2 && c4.raidSetName == "MIRROR")
             check("simulator: RAID 1 size follows the firmware formula", r4.volume(0).totalBlocks == 7_813_922_816)
         } else { check("simulator: read after mode change", false) }
+
+        // The reset race seen on real hardware: the controller accepts the mode change and
+        // resets the array before the app reads the reply, so the follow-up ack read fails
+        // with "Device not configured" even though the change was delivered.
+        let race = ControllerSimulator()
+        race.resetsOnModeChange = true
+        let rdev = Device(simulator: race)
+        var raceOutcome: ModeChangeOutcome?
+        var raceError: String?
+        do { raceOutcome = try performModeChange(dev: rdev, bsdNames: [], payload: modeChangePayload(mode: .raid1, name: "MIRROR", disks: d3)) }
+        catch { raceError = "\(error)" }
+        check("mode change: accepted when the reset beats the reply", raceOutcome == .accepted && raceError == nil)
+        check("mode change: the interrupted command was fully sent", rdev.sentOpcode == 0xB0)
+        race.detached = false   // the G-RAID comes back after its reset
+        if let (c5, _, _) = try? fetchAll(rdev) {
+            check("mode change: the change applied during the reset", c5.currentMode == 2 && c5.raidSetName == "MIRROR")
+        } else { check("mode change: read after the reset", false) }
     } else {
         check("simulator: fetchAll", false)
     }
+
+    // A read failing before the whole packet reached the controller must stay an error:
+    // sentOpcode still names the previous command, so nothing was changed.
+    let gone = ControllerSimulator()
+    gone.detached = true
+    let gdev = Device(simulator: gone)
+    var goneError: String?
+    do { _ = try gdev.execute(.modeChange(payload: [UInt8](repeating: 0, count: 128))) } catch { goneError = "\(error)" }
+    check("mode change: a failure before the packet is sent stays an error", goneError?.contains("Device not configured") == true && gdev.sentOpcode == nil)
+    check("errors: a gone disk is told by its code, with the same message", SectorReadError(lba: 0x11, code: ENXIO).diskGone
+          && "\(SectorReadError(lba: 0x11, code: ENXIO))" == "read of sector 0x11 failed: Device not configured"
+          && !SectorReadError(lba: 0x11, code: EIO).diskGone && !SectorReadError(lba: 0x11, code: 0).diskGone
+          && "\(SectorReadError(lba: 0x11, code: 0))" == "read of sector 0x11 failed: short read")
+    check("errors: Full Disk Access is told by its code", DeviceOpenError(path: "/dev/rdisk4", code: EPERM).needsFullDiskAccess
+          && !DeviceOpenError(path: "/dev/rdisk4", code: EACCES).needsFullDiskAccess
+          && "\(DeviceOpenError(path: "/dev/rdisk4", code: EACCES))".hasSuffix("(run with sudo)"))
+
+    // A refused first attempt must not count as delivered: the controller refuses the mode
+    // change, then the disk goes away (a cable pulled) before execute's retry is sent.
+    let mirror = modeChangePayload(mode: .raid1, name: "MIRROR", disks: DiskStatus(raw: ControllerSimulator.capturedDisks))
+    let refuser = ControllerSimulator()
+    let fdev = Device(simulator: refuser)
+    refuser.refuseModeChange = 0xE0
+    refuser.detachAfterRefusal = true
+    var refusedOutcome: ModeChangeOutcome?
+    var refusedError: String?
+    do { refusedOutcome = try performModeChange(dev: fdev, bsdNames: [], payload: mirror) } catch { refusedError = "\(error)" }
+    check("mode change: refused, then the disk gone before the retry, is an error", refusedOutcome == nil && refusedError?.contains("Device not configured") == true)
+    check("mode change: a refused attempt doesn't count as delivered", fdev.sentOpcode == nil)
+    refuser.detached = false
+    check("mode change: the refused change wasn't applied", (try? fetchAll(fdev))?.0.currentMode == 1)
+    // Refused once, then accepted on the retry: a normal success.
+    refuser.refuseModeChange = 0xE0
+    let retried = try? performModeChange(dev: fdev, bsdNames: [], payload: mirror)
+    check("mode change: accepted on the retry after a refusal", retried == .accepted && (try? fetchAll(fdev))?.0.currentMode == 2)
+
+    // A rebuild the controller never acknowledges (status 0xF2) must not be reported as started.
+    let quiet = ControllerSimulator()
+    quiet.dropModeChangeReply = true
+    let qdev = Device(simulator: quiet)
+    qdev.ackTimeout = 0.05   // the real mode-change wait is 8 s; the status is what matters
+    let beforeCaps = quiet.caps
+    let qDisks = DiskStatus(raw: quiet.disks)
+    var qOutcome: ModeChangeOutcome?
+    var qError: String?
+    do { qOutcome = try performModeChange(dev: qdev, bsdNames: [], payload: rebuildPayload(source: 0, name: "G-RAID", disks: qDisks)) }
+    catch { qError = "\(error)" }
+    let quietReport = rebuildReport(source: 0, outcome: qOutcome ?? .accepted)
+    check("rebuild: status 0xF2 is no acknowledgement", qOutcome == .noAck && qError == nil)
+    check("rebuild: a timeout does not change the array", quiet.caps == beforeCaps)
+    check("rebuild: no acknowledgement is not reported as started", qOutcome == .noAck && !quietReport.started && quietReport.title != "Rebuild started")
+    let startedReport = rebuildReport(source: 0, outcome: .accepted)
+    check("rebuild: an accepted rebuild is reported as started", startedReport.started && startedReport.title == "Rebuild started")
     var tb3caps = ControllerSimulator.capturedCaps
     tb3caps.replaceSubrange(8..<10, with: [0x16, 0x05])
     check("model registry picks TB3 for firmware 16…", DeviceModel.identify(Capabilities(raw: tb3caps)) == .graidTB3)
@@ -365,6 +435,10 @@ func selfTest() -> Bool {
         check("cli: disk names", isDiskArgument("disk4") && isDiskArgument("/dev/rdisk12") && !isDiskArgument("disk-notes.bin") && !isDiskArgument("/tmp/disk4.img") && !isDiskArgument("disk4s1"))
         check("cli: BSD name and raw path", bsdName("/dev/rdisk4") == "disk4" && bsdName("rdisk4") == "disk4" && devicePath("disk4") == "/dev/rdisk4" && devicePath("/dev/disk4") == "/dev/rdisk4" && devicePath("/tmp/fake.img") == "/tmp/fake.img")
         check("cli: help is a command", parse("--help")?.command == "--help" && parse("")?.command == nil)
+        check("cli: help after a command is help, not a path",
+              parse("firmware-dump --help").map { asksForHelp($0.positional) } == true
+              && parse("firmware-dump -h").map { asksForHelp($0.positional) } == true
+              && parse("firmware-dump out.bin").map { asksForHelp($0.positional) } == false)
     }
     return ok
 }

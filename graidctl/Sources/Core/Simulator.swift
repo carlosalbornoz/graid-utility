@@ -68,6 +68,20 @@ final class ControllerSimulator {
     var silent = false
     /// How many reads of the result sector say "in process" (0x10) before the final status.
     var busyReads = 0
+    /// While set, an accepted mode change resets the controller as on real hardware: every
+    /// read after the command was delivered fails like a pread on the disk that just went away.
+    var resetsOnModeChange = false
+    /// While set, every read fails ("Device not configured"), as on a disk gone mid-handshake.
+    var detached = false
+    /// The next mode change is refused with this status (0xE0 = CRC error…) and nothing changes.
+    var refuseModeChange: UInt8?
+    /// The next mode change is accepted as delivered, but no reply is written, so the ack read
+    /// times out (status 0xF2) and the array is left as it was.
+    var dropModeChangeReply = false
+    /// With `refuseModeChange`: the disk goes away right after the refusal is read, as on a cable
+    /// pulled before the retry is sent.
+    var detachAfterRefusal = false
+    private var detachAfterNextReply = false
     /// Controller RAM for GetRegister: a made-up pattern, with the RAID 1 bytes set like a
     /// degraded array running on port 0.
     var xdata: [UInt8] = {
@@ -104,6 +118,7 @@ final class ControllerSimulator {
                     return ack
                 }
                 ack = p; pendingAck = nil
+                if detachAfterNextReply { detachAfterNextReply = false; detached = true }
             }
             return ack
         }
@@ -141,6 +156,14 @@ final class ControllerSimulator {
         let c = crc32(echo + data)
         if crc != [UInt8(c >> 24), UInt8((c >> 16) & 0xFF), UInt8((c >> 8) & 0xFF), UInt8(c & 0xFF)] {
             status = 0xE0
+        } else if command[0] == 0xB0 && dropModeChangeReply {
+            dropModeChangeReply = false
+            executed.append(command[0])
+            return
+        } else if command[0] == 0xB0, let refusal = refuseModeChange {
+            refuseModeChange = nil
+            status = refusal
+            if detachAfterRefusal { detachAfterRefusal = false; detachAfterNextReply = true }
         } else if !forcedStatuses.isEmpty {
             status = forcedStatuses.removeFirst()
         } else {
@@ -150,7 +173,9 @@ final class ControllerSimulator {
             case 0x11: reply = caps
             case 0x15: reply = raid
             case 0x17: reply = disks
-            case 0xB0: applyModeChange(data)
+            case 0xB0:
+                applyModeChange(data)
+                if resetsOnModeChange { detached = true }   // the reset happens before the reply is read
             case 0x50:
                 let addr = Int(command[2]) << 8 | Int(command[3])
                 if addr < xdata.count { reply = [xdata[addr]] } else { status = 0xFF }

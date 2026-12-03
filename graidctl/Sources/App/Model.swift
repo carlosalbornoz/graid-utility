@@ -134,6 +134,7 @@ struct MountedVolume {
 
 @MainActor
 final class AppModel: ObservableObject {
+    // Lives for the process: its tasks capture self strongly on purpose.
     enum Phase: Equatable { case scanning, noDevice, needsAccess, needsFullDiskAccess, ready, startingUp, ejected }
 
     static let shared = AppModel()
@@ -162,8 +163,8 @@ final class AppModel: ObservableObject {
     var startingUpTooLong: Bool { startingSince.map { Date().timeIntervalSince($0) > 90 } ?? false }
     /// Whole disks the user ejected: not read until unplugged or mounted again.
     @Published var ejectedDisks: Set<String> = []
-    /// Volumes (partitions) that were mounted before the eject, so Mount Again restores exactly those.
-    private var ejectedVolumes: [String] = []
+    /// Volumes that were mounted before an eject, per unit, so one unit's eject can't wipe another's.
+    private var ejectedVolumes: [String: [String]] = [:]
     /// True while Mount Again is running (shown on its button).
     @Published var mounting = false
     /// Set when Mount Again succeeds; the first status read that starts after it ends `mounting`.
@@ -224,6 +225,8 @@ final class AppModel: ObservableObject {
     private var watcher: DiskWatcher?
     private var pendingRefresh: DispatchWorkItem?
     private var timer: Timer?
+    /// Set in `start()`. The poll timer waits for this, so previews never scan real disks.
+    private var started = false
 
     var selected: Unit? { units.first { $0.id == selectedID } ?? units.first }
 
@@ -239,7 +242,8 @@ final class AppModel: ObservableObject {
     }
 
     func start() {
-        guard watcher == nil else { return }
+        guard !started else { return }
+        started = true
         recentEvents = eventLog.load()
         watcher = DiskWatcher(onChange: { [weak self] in Task { @MainActor in self?.scheduleRefresh() } },
                               onEject: { [weak self] bsd in Task { @MainActor in self?.noteExternalEject(bsd) } })
@@ -249,13 +253,18 @@ final class AppModel: ObservableObject {
 
     private func rescheduleTimer() {
         timer?.invalidate()
-        guard watcher != nil else { return }   // polling starts with start(), not before (or in previews)
+        guard started else { return }   // polling starts with start(), not before (or in previews)
         let interval: TimeInterval = windowVisible ? 15 : 60
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self, !self.isWorking else { return }
+                guard let self else { return }
+                if self.isWorking {
+                    if self.mounting { self.scheduleRefresh(after: 1) }
+                    return
+                }
                 // In the background keep polling even with nothing connected, to catch reconnects.
-                guard self.phase == .ready || !self.windowVisible else { return }
+                // .ejected skips the timer, so Mount Again would stay on "Mounting…" if its scan was missed.
+                guard self.phase == .ready || self.mounting || !self.windowVisible else { return }
                 if self.shouldSkipIdleCheck() { return }
                 self.refresh(quiet: true)
             }
@@ -378,27 +387,27 @@ final class AppModel: ObservableObject {
         let unitName = self.name(of: unit)
         Task.detached {
             var notice: Notice
-            var opened: Device?
             do {
                 let dev = try Device(path: unit.path)
-                opened = dev
                 let (caps, raid, disks) = try fetchAll(dev)
                 if let problem = controllerProblem(caps: caps, expectedID: unit.id) { throw ToolError(problem) }
                 if let problem = rebuildProblem(caps: caps, raid: raid, disks: disks, source: source) { throw ToolError(problem) }
-                _ = try performModeChange(dev: dev, bsdNames: unit.bsdNames,
-                                          payload: rebuildPayload(source: source, name: caps.raidSetName, disks: disks))
-                notice = Notice(.done, "Rebuild started", "The G-RAID copies Bay \(source + 1) onto Bay \(2 - source). It reconnects in a few seconds, then copies by itself.")
-                let event = GRAIDEvent(unitID: unit.id, unitName: unitName, category: .array, severity: .warning,
-                                       title: "Rebuild requested", detail: "Bay \(source + 1) onto Bay \(2 - source)")
-                await MainActor.run { self.log([event]) }
+                switch try performModeChange(dev: dev, bsdNames: unit.bsdNames,
+                                             payload: rebuildPayload(source: source, name: caps.raidSetName, disks: disks)) {
+                case .accepted:
+                    let report = rebuildReport(source: source, outcome: .accepted)
+                    notice = Notice(.done, report.title, report.detail)
+                    let event = GRAIDEvent(unitID: unit.id, unitName: unitName, category: .array, severity: .warning,
+                                           title: "Rebuild requested", detail: "Bay \(source + 1) onto Bay \(2 - source)")
+                    await MainActor.run { self.log([event]) }
+                case .noAck:
+                    let report = rebuildReport(source: source, outcome: .noAck)
+                    notice = Notice(.info, report.title, report.detail)
+                }
             } catch {
-                // The controller resets as soon as it accepts the command, so the follow-up read
-                // can fail even though the rebuild started. Only when the whole command had been
-                // sent: the same error before that (the disk went away) means nothing started.
-                let text = "\(error)"
-                notice = opened?.sentOpcode == 0xB0 && text.contains("Device not configured")
-                    ? Notice(.done, "Rebuild started", "The G-RAID is resetting. It reconnects in a few seconds, then copies by itself.")
-                    : Notice(.problem, "The rebuild wasn't started", text)
+                // A reset beating the reply no longer lands here: performModeChange reports a
+                // command the controller accepted as done even when the reply read failed.
+                notice = Notice(.problem, "The rebuild wasn't started", "\(error)")
             }
             let reported = notice
             await MainActor.run {
@@ -495,7 +504,12 @@ final class AppModel: ObservableObject {
     }
 
     func refresh(quiet: Bool = false) {
-        if isWorking { return }
+        if isWorking {
+            // Mount Again stays on "Mounting…" until a scan finishes. Another operation holding
+            // the app skipped this pass; try again instead of leaving the label up.
+            if mounting { scheduleRefresh(after: 1) }
+            return
+        }
         // Coalesce: launch, the disk watcher and the timer can all ask at once.
         if scanning { rescanPending = true; return }
         scanning = true
@@ -580,7 +594,7 @@ final class AppModel: ObservableObject {
                 dev = try Device(path: c.rawPath)
                 st = try dev.execute(.identify).0
             } catch {
-                if "\(error)".contains("Full Disk Access") { blocked.append(c.bsdName) }
+                if (error as? DeviceOpenError)?.needsFullDiskAccess == true { blocked.append(c.bsdName) }
                 continue
             }
             guard st == 0x00 || st == 0x20 else { continue }
@@ -676,7 +690,7 @@ final class AppModel: ObservableObject {
     /// the Eject button had been used, so status checks don't keep the controller busy.
     func noteExternalEject(_ bsd: String) {
         guard let unit = units.first(where: { $0.bsdNames.contains(bsd) }), !ejectedDisks.contains(bsd) else { return }
-        ejectedVolumes = unit.volumes.map(\.bsd)   // volumes only: system partitions are never remounted
+        ejectedVolumes[unit.id] = unit.volumes.map(\.bsd)   // volumes only: system partitions are never remounted
         ejectedDisks.insert(bsd)
         log([GRAIDEvent(unitID: unit.id, unitName: name(of: unit), category: .connection, severity: .info,
                         title: "Ejected", detail: "From another app, such as Finder")])
@@ -690,7 +704,7 @@ final class AppModel: ObservableObject {
     func eject(_ unit: Unit) {
         isWorking = true
         message = nil
-        ejectedVolumes = unit.volumes.map(\.bsd)   // volumes only: system partitions are never remounted
+        ejectedVolumes[unit.id] = unit.volumes.map(\.bsd)   // volumes only: system partitions are never remounted
         Task { @MainActor in
             for bsd in unit.bsdNames {
                 ejectedDisks.insert(bsd)   // before the eject request, so the watcher doesn't log it twice
@@ -753,7 +767,9 @@ final class AppModel: ObservableObject {
         mounting = true
         message = nil
         let disks = ejectedDisks
-        let remembered = ejectedVolumes
+        let remembered = ejectedVolumes.values.flatMap { $0 }.filter { vol in
+            disks.contains { vol == $0 || vol.hasPrefix($0 + "s") }
+        }
         Task { @MainActor in
             var failure: String?
             var mountWhole = remembered.isEmpty
@@ -776,7 +792,7 @@ final class AppModel: ObservableObject {
                     if let why, !after.contains(where: { $0.kind == .volume && $0.isMounted }) { failure = why }
                 }
             }
-            ejectedVolumes = []
+            ejectedVolumes = [:]
             ejectedDisks = []
             isWorking = false
             if let f = failure {
@@ -887,10 +903,12 @@ final class DiskWatcher {
 
     /// `onEject` gets the BSD name of any disk another app (Finder, Disk Utility, diskutil)
     /// is about to eject. The watcher always approves; it only listens.
-    init(onChange: @escaping () -> Void, onEject: @escaping (String) -> Void = { _ in }) {
+    init?(onChange: @escaping () -> Void, onEject: @escaping (String) -> Void = { _ in }) {
+        guard let session = DASessionCreate(kCFAllocatorDefault) else { return nil }
         self.onChange = onChange
         self.onEject = onEject
-        session = DASessionCreate(kCFAllocatorDefault)!
+        self.session = session
+        // passUnretained: created once in AppModel.start and never released.
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         DARegisterDiskAppearedCallback(session, nil, { _, ctx in
             Unmanaged<DiskWatcher>.fromOpaque(ctx!).takeUnretainedValue().onChange()
