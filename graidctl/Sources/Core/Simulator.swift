@@ -34,10 +34,24 @@ struct DeviceModel: Equatable {
 
 /// Answers sector reads the way the real controller does: it decodes the read-sequence
 /// packets, checks the CRC, and writes replies into the shared result sector (LBA 0x11)
-/// with the request echoed at 0x40. Each reply only overwrites its own length, and
-/// `staleReads` makes the first reads after a command return the previous buffer, which is
-/// the race seen on real hardware.
+/// with the request echoed at 0x40. Each reply only overwrites its own length, and queued
+/// `.stale(n)` faults make the first reads after a command return the previous buffer,
+/// which is the race seen on real hardware.
 final class ControllerSimulator {
+    /// Per-opcode fault injected the next time a valid packet with that opcode arrives.
+    enum Fault: Equatable {
+        /// Refuse the command with this raw status byte without executing it.
+        case refuse(UInt8)
+        /// Ignore the command: don't execute it and don't update the ack sector (causes a timeout).
+        case drop
+        /// Execute the command, but answer the first `n` ack reads with 0x10 (in process).
+        case busy(Int)
+        /// Execute the command, but keep returning the previous ack sector for `n` ack reads.
+        case stale(Int)
+        /// Execute the command, then detach the disk before the reply is read (reset-beats-reply).
+        case detach
+    }
+
     // Replies captured from a real G-RAID with Thunderbolt (RAID 0, 2 × HGST 4 TB), 2026-11-07.
     static let capturedCaps = hexBytes(
         "0102211b9210000014082730021100007278f58a240eedbe00000000010000ff0000000001000f0001000000ffffff00" +
@@ -60,28 +74,10 @@ final class ControllerSimulator {
     var caps = ControllerSimulator.capturedCaps
     var raid = ControllerSimulator.capturedRaid
     var disks = ControllerSimulator.capturedDisks
-    var staleReads = 0
-    // Faults, for tests of the error paths.
-    /// Statuses to answer the next commands with, instead of running them (0xE0 = CRC error…).
-    var forcedStatuses: [UInt8] = []
-    /// While set, commands are ignored: the result sector keeps the previous reply.
-    var silent = false
-    /// How many reads of the result sector say "in process" (0x10) before the final status.
-    var busyReads = 0
-    /// While set, an accepted mode change resets the controller as on real hardware: every
-    /// read after the command was delivered fails like a pread on the disk that just went away.
-    var resetsOnModeChange = false
+    /// Per-opcode fault queue: each valid packet pops and applies the first fault for its opcode.
+    var faults: [UInt8: [Fault]] = [:]
     /// While set, every read fails ("Device not configured"), as on a disk gone mid-handshake.
     var detached = false
-    /// The next mode change is refused with this status (0xE0 = CRC error…) and nothing changes.
-    var refuseModeChange: UInt8?
-    /// The next mode change is accepted as delivered, but no reply is written, so the ack read
-    /// times out (status 0xF2) and the array is left as it was.
-    var dropModeChangeReply = false
-    /// With `refuseModeChange`: the disk goes away right after the refusal is read, as on a cable
-    /// pulled before the retry is sent.
-    var detachAfterRefusal = false
-    private var detachAfterNextReply = false
     /// Controller RAM for GetRegister: a made-up pattern, with the RAID 1 bytes set like a
     /// degraded array running on port 0.
     var xdata: [UInt8] = {
@@ -89,7 +85,9 @@ final class ControllerSimulator {
         x[0x04BF] = 1; x[0x0629] = 2; x[0x060B] = 0x01; x[0x060A] = 0
         return x
     }()
-    /// Commands executed, by opcode, for tests.
+    /// Every valid-CRC packet received, by opcode (including refused or dropped ones).
+    private(set) var receivedOpcodes: [UInt8] = []
+    /// Commands whose handler actually ran, by opcode, for tests.
     private(set) var executed: [UInt8] = []
     var executedOpcodes: [UInt8] { executed }
     /// A made-up 128 KB flash image: a recognisable pattern, not real firmware.
@@ -118,7 +116,6 @@ final class ControllerSimulator {
                     return ack
                 }
                 ack = p; pendingAck = nil
-                if detachAfterNextReply { detachAfterNextReply = false; detached = true }
             }
             return ack
         }
@@ -146,7 +143,6 @@ final class ControllerSimulator {
     }
 
     private func complete(_ bytes: [UInt8], long: Bool) {
-        if silent { return }
         let control = Array(bytes[0..<4]), command = Array(bytes[4..<8])
         let data = long ? Array(bytes[8..<136]) : []
         let crc = Array(bytes.suffix(4))
@@ -154,35 +150,37 @@ final class ControllerSimulator {
         var status: UInt8 = 0x20
         var reply: [UInt8] = []
         let c = crc32(echo + data)
+        let opcode = command[0]
+        var nextStale = 0
+        var nextBusy = 0
+
         if crc != [UInt8(c >> 24), UInt8((c >> 16) & 0xFF), UInt8((c >> 8) & 0xFF), UInt8(c & 0xFF)] {
             status = 0xE0
-        } else if command[0] == 0xB0 && dropModeChangeReply {
-            dropModeChangeReply = false
-            executed.append(command[0])
-            return
-        } else if command[0] == 0xB0, let refusal = refuseModeChange {
-            refuseModeChange = nil
-            status = refusal
-            if detachAfterRefusal { detachAfterRefusal = false; detachAfterNextReply = true }
-        } else if !forcedStatuses.isEmpty {
-            status = forcedStatuses.removeFirst()
         } else {
-            executed.append(command[0])
-            switch command[0] {
-            case 0x10: status = 0x00
-            case 0x11: reply = caps
-            case 0x15: reply = raid
-            case 0x17: reply = disks
-            case 0xB0:
-                applyModeChange(data)
-                if resetsOnModeChange { detached = true }   // the reset happens before the reply is read
-            case 0x50:
-                let addr = Int(command[2]) << 8 | Int(command[3])
-                if addr < xdata.count { reply = [xdata[addr]] } else { status = 0xFF }
-            case 0x20:
-                let addr = (Int(command[2]) << 8 | Int(command[3])) << 7
-                if addr + 128 <= ControllerSimulator.flash.count { reply = Array(ControllerSimulator.flash[addr..<(addr + 128)]) } else { status = 0xFF }
-            default: status = 0xF0
+            receivedOpcodes.append(opcode)
+            let fault: Fault? = {
+                guard var queue = faults[opcode], !queue.isEmpty else { return nil }
+                let first = queue.removeFirst()
+                faults[opcode] = queue.isEmpty ? nil : queue
+                return first
+            }()
+
+            switch fault {
+            case .drop:
+                return
+            case .refuse(let code):
+                status = code
+            case .busy(let n):
+                nextBusy = n
+                (status, reply) = runCommand(opcode: opcode, command: command, data: data)
+            case .stale(let n):
+                nextStale = n
+                (status, reply) = runCommand(opcode: opcode, command: command, data: data)
+            case .detach:
+                (status, reply) = runCommand(opcode: opcode, command: command, data: data)
+                detached = true   // the reset happens before the reply is read
+            case nil:
+                (status, reply) = runCommand(opcode: opcode, command: command, data: data)
             }
         }
         var next = ack
@@ -190,16 +188,45 @@ final class ControllerSimulator {
         next.replaceSubrange(0x40..<0x50, with: echo)
         if !reply.isEmpty { next.replaceSubrange(0x50..<(0x50 + reply.count), with: reply) }
         pendingAck = next
-        staleLeft = staleReads
-        busyLeft = busyReads
+        staleLeft = nextStale
+        busyLeft = nextBusy
+    }
+
+    private func runCommand(opcode: UInt8, command: [UInt8], data: [UInt8]) -> (status: UInt8, reply: [UInt8]) {
+        executed.append(opcode)
+        switch opcode {
+        case 0x10: return (0x00, [])
+        case 0x11: return (0x20, caps)
+        case 0x15: return (0x20, raid)
+        case 0x17: return (0x20, disks)
+        case 0xB0:
+            applyModeChange(data)
+            return (0x20, [])
+        case 0x50:
+            let addr = Int(command[2]) << 8 | Int(command[3])
+            return addr < xdata.count ? (0x20, [xdata[addr]]) : (0xFF, [])
+        case 0x20:
+            let addr = (Int(command[2]) << 8 | Int(command[3])) << 7
+            return addr + 128 <= ControllerSimulator.flash.count
+                ? (0x20, Array(ControllerSimulator.flash[addr..<(addr + 128)]))
+                : (0xFF, [])
+        default:
+            return (0xF0, [])
+        }
     }
 
     private func applyModeChange(_ p: [UInt8]) {
         let mode = p[8]
+        let isRebuild = p[0x0A] == 0x81
         caps[36] = mode
         raid[0] = mode
-        raid[4] = 0      // volume online
+        raid[4] = isRebuild ? 2 : 0      // rebuilding or online
         raid[5] = mode
+        disks[0] = mode
+        if isRebuild {
+            let targetBay = Int(p[0x1D])
+            if (0..<5).contains(targetBay) { disks[4 + targetBay * 76] = 1 }
+        }
         let name = Array(p[0x5C..<0x6B])
         caps.replaceSubrange(49..<64, with: name)
         // Recompute the volume size the way the firmware does.
