@@ -208,7 +208,7 @@ struct MenuBarContent: View {
             ForEach(model.units) { u in
                 Text("\(model.units.count > 1 ? model.name(of: u) : u.model.name): \(modeText(u.caps.currentMode)), \(u.statusText)")
                 ForEach(u.disks.presentPorts, id: \.index) { p in
-                    Text("    Disk \(p.index + 1): \(diskStatusText(p.status))")
+                    Text("    Disk \(p.index + 1): \(p.state.text)")
                 }
             }
             if let idle = model.idleSince {

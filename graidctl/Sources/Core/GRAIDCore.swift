@@ -106,45 +106,380 @@ func modeText(_ m: UInt8) -> String {
     }
 }
 
-func volumeStatusText(_ s: UInt8) -> String {
-    let t = ["Online", "Degraded", "Rebuilding", "Rebuild Failed", "Data Lost", "Migrating",
-             "Verifying", "Verify Failed", "Rebuilding Paused", "Verifying Paused"]
-    if s < t.count { return t[Int(s)] }
-    if s == 0x10 { return "Not Configured" }
-    if s == 0x11 { return "Broken" }
-    return "Unknown (\(hex(s)))"
-}
+/// Parsed controller volume status (GetRAIDStatus volume+0, PROTOCOL.md).
+/// Preserves unknown bytes verbatim as `.unknown(UInt8)`.
+enum VolumeState: Equatable, Hashable, CustomStringConvertible {
+    case online            // 0x00
+    case degraded          // 0x01
+    case rebuilding        // 0x02
+    case rebuildFailed     // 0x03
+    case dataLost          // 0x04
+    case migrating         // 0x05
+    case verifying         // 0x06
+    case verifyFailed      // 0x07
+    case rebuildingPaused  // 0x08
+    case verifyingPaused   // 0x09
+    case notConfigured     // 0x10
+    case broken            // 0x11
+    case unknown(UInt8)
 
-func diskStatusText(_ s: UInt8) -> String {
-    let t = ["Online", "Rebuilding", "Empty", "Missing", "Blank", "ID Mismatch", "Rejected",
-             "Predictive Failure", "Failed", "Spare", "Not Participating", "Verifying", "Migrating"]
-    if s < t.count { return t[Int(s)] }
-    if s == 0x11 { return "Rebuilding Paused" }
-    if s == 0x1B { return "Verifying Paused" }
-    return "Unknown (\(hex(s)))"
-}
+    init(raw: UInt8) {
+        switch raw {
+        case 0x00: self = .online
+        case 0x01: self = .degraded
+        case 0x02: self = .rebuilding
+        case 0x03: self = .rebuildFailed
+        case 0x04: self = .dataLost
+        case 0x05: self = .migrating
+        case 0x06: self = .verifying
+        case 0x07: self = .verifyFailed
+        case 0x08: self = .rebuildingPaused
+        case 0x09: self = .verifyingPaused
+        case 0x10: self = .notConfigured
+        case 0x11: self = .broken
+        default: self = .unknown(raw)
+        }
+    }
 
-/// The name shown in the app. The controller's "Blank" means "not part of the array", not
-/// "empty" (in the 2026-11-08 test the Blank drive held the newest data), and "Rejected" is the
-/// few seconds it spends checking a returning drive. The controller's own terms stay in the CLI
-/// and the health report.
-func diskStatusDisplay(_ s: UInt8) -> String {
-    switch s {
-    case 4: return "Not in use"
-    case 6: return "Checking"
-    default: return diskStatusText(s)
+    var rawValue: UInt8 {
+        switch self {
+        case .online: return 0x00
+        case .degraded: return 0x01
+        case .rebuilding: return 0x02
+        case .rebuildFailed: return 0x03
+        case .dataLost: return 0x04
+        case .migrating: return 0x05
+        case .verifying: return 0x06
+        case .verifyFailed: return 0x07
+        case .rebuildingPaused: return 0x08
+        case .verifyingPaused: return 0x09
+        case .notConfigured: return 0x10
+        case .broken: return 0x11
+        case .unknown(let raw): return raw
+        }
+    }
+
+    var text: String {
+        switch self {
+        case .online: return "Online"
+        case .degraded: return "Degraded"
+        case .rebuilding: return "Rebuilding"
+        case .rebuildFailed: return "Rebuild Failed"
+        case .dataLost: return "Data Lost"
+        case .migrating: return "Migrating"
+        case .verifying: return "Verifying"
+        case .verifyFailed: return "Verify Failed"
+        case .rebuildingPaused: return "Rebuilding Paused"
+        case .verifyingPaused: return "Verifying Paused"
+        case .notConfigured: return "Not Configured"
+        case .broken: return "Broken"
+        case .unknown(let raw): return "Unknown (\(hex(raw)))"
+        }
+    }
+
+    var description: String { text }
+
+    /// Background array work is in progress or paused (blocks mode changes).
+    var isBusy: Bool {
+        switch self {
+        case .rebuilding, .migrating, .verifying, .rebuildingPaused, .verifyingPaused:
+            return true
+        case .online, .degraded, .rebuildFailed, .dataLost, .verifyFailed,
+             .notConfigured, .broken, .unknown:
+            return false
+        }
+    }
+
+    /// Background array work is actively running right now (not paused).
+    var isActive: Bool {
+        switch self {
+        case .rebuilding, .migrating, .verifying:
+            return true
+        case .online, .degraded, .rebuildFailed, .dataLost, .verifyFailed,
+             .rebuildingPaused, .verifyingPaused, .notConfigured, .broken, .unknown:
+            return false
+        }
+    }
+
+    /// A RAID 1 rebuild copy is running or paused (controller RAM holds its position).
+    var isRebuilding: Bool {
+        switch self {
+        case .rebuilding, .rebuildingPaused:
+            return true
+        case .online, .degraded, .rebuildFailed, .dataLost, .migrating, .verifying,
+             .verifyFailed, .verifyingPaused, .notConfigured, .broken, .unknown:
+            return false
+        }
+    }
+
+    /// Unrecoverable or failed array state (red health indicator, distinct from degraded).
+    var isFailed: Bool {
+        switch self {
+        case .rebuildFailed, .dataLost, .verifyFailed, .broken:
+            return true
+        case .online, .degraded, .rebuilding, .migrating, .verifying,
+             .rebuildingPaused, .verifyingPaused, .notConfigured, .unknown:
+            return false
+        }
+    }
+
+    /// Severity when the array transitions into this state in the event log.
+    var eventSeverity: EventSeverity {
+        switch self {
+        case .online:
+            return .info
+        case .degraded, .rebuildFailed, .dataLost, .verifyFailed, .broken:
+            return .critical
+        case .rebuilding, .migrating, .verifying, .rebuildingPaused, .verifyingPaused,
+             .notConfigured, .unknown:
+            return .warning
+        }
     }
 }
 
-/// One sentence for the states whose name alone could mislead, or nil.
+/// Parsed controller disk status (GetDiskStatus port+0, PROTOCOL.md).
+/// Preserves unknown bytes verbatim as `.unknown(UInt8)`.
+enum DiskState: Equatable, Hashable, CustomStringConvertible {
+    enum Tone: Equatable { case ok, warning, problem }
+
+    case online             // 0x00
+    case rebuilding         // 0x01
+    case empty              // 0x02
+    case missing            // 0x03
+    case blank              // 0x04
+    case idMismatch         // 0x05
+    case rejected           // 0x06
+    case predictiveFailure  // 0x07
+    case failed             // 0x08
+    case spare              // 0x09
+    case notParticipating   // 0x0A
+    case verifying          // 0x0B
+    case migrating          // 0x0C
+    case rebuildingPaused   // 0x11
+    case verifyingPaused    // 0x1B
+    case unknown(UInt8)
+
+    init(raw: UInt8) {
+        switch raw {
+        case 0x00: self = .online
+        case 0x01: self = .rebuilding
+        case 0x02: self = .empty
+        case 0x03: self = .missing
+        case 0x04: self = .blank
+        case 0x05: self = .idMismatch
+        case 0x06: self = .rejected
+        case 0x07: self = .predictiveFailure
+        case 0x08: self = .failed
+        case 0x09: self = .spare
+        case 0x0A: self = .notParticipating
+        case 0x0B: self = .verifying
+        case 0x0C: self = .migrating
+        case 0x11: self = .rebuildingPaused
+        case 0x1B: self = .verifyingPaused
+        default: self = .unknown(raw)
+        }
+    }
+
+    var rawValue: UInt8 {
+        switch self {
+        case .online: return 0x00
+        case .rebuilding: return 0x01
+        case .empty: return 0x02
+        case .missing: return 0x03
+        case .blank: return 0x04
+        case .idMismatch: return 0x05
+        case .rejected: return 0x06
+        case .predictiveFailure: return 0x07
+        case .failed: return 0x08
+        case .spare: return 0x09
+        case .notParticipating: return 0x0A
+        case .verifying: return 0x0B
+        case .migrating: return 0x0C
+        case .rebuildingPaused: return 0x11
+        case .verifyingPaused: return 0x1B
+        case .unknown(let raw): return raw
+        }
+    }
+
+    var text: String {
+        switch self {
+        case .online: return "Online"
+        case .rebuilding: return "Rebuilding"
+        case .empty: return "Empty"
+        case .missing: return "Missing"
+        case .blank: return "Blank"
+        case .idMismatch: return "ID Mismatch"
+        case .rejected: return "Rejected"
+        case .predictiveFailure: return "Predictive Failure"
+        case .failed: return "Failed"
+        case .spare: return "Spare"
+        case .notParticipating: return "Not Participating"
+        case .verifying: return "Verifying"
+        case .migrating: return "Migrating"
+        case .rebuildingPaused: return "Rebuilding Paused"
+        case .verifyingPaused: return "Verifying Paused"
+        case .unknown(let raw): return "Unknown (\(hex(raw)))"
+        }
+    }
+
+    var description: String { text }
+
+    /// The name shown in the app. The controller's "Blank" means "not part of the array", not
+    /// "empty" (in the 2026-11-08 test the Blank drive held the newest data), and "Rejected" is the
+    /// few seconds it spends checking a returning drive. The controller's own terms stay in the CLI
+    /// and the health report.
+    var displayText: String {
+        switch self {
+        case .blank: return "Not in use"
+        case .rejected: return "Checking"
+        default: return text
+        }
+    }
+
+    /// One sentence for the states whose name alone could mislead, or nil.
+    func explanation(degradedRAID1: Bool) -> String? {
+        switch self {
+        case .blank:
+            return degradedRAID1
+                ? "The G-RAID isn't using this drive. Its contents haven't been erased, and it may hold changes the other drive doesn't have."
+                : "The G-RAID isn't using this drive. Its contents haven't been erased."
+        case .rejected:
+            return "The G-RAID is checking this drive. It's re-admitted if it missed no changes while it was out."
+        case .online, .rebuilding, .empty, .missing, .idMismatch, .predictiveFailure, .failed,
+             .spare, .notParticipating, .verifying, .migrating, .rebuildingPaused,
+             .verifyingPaused, .unknown:
+            return nil
+        }
+    }
+
+    /// Still holds a readable full copy of a RAID 1 mirror: Online, Predictive Failure
+    /// (failing but readable), Verifying, Migrating.
+    var holdsCopy: Bool {
+        switch self {
+        case .online, .predictiveFailure, .verifying, .migrating, .verifyingPaused:
+            return true
+        case .rebuilding, .empty, .missing, .blank, .idMismatch, .rejected, .failed,
+             .spare, .notParticipating, .rebuildingPaused, .unknown:
+            return false
+        }
+    }
+
+    /// Member is gone or rejected and holds no usable copy in the array.
+    var lostCopy: Bool {
+        switch self {
+        case .missing, .idMismatch, .rejected, .failed:
+            return true
+        case .online, .rebuilding, .empty, .blank, .predictiveFailure, .spare,
+             .notParticipating, .verifying, .migrating, .rebuildingPaused,
+             .verifyingPaused, .unknown:
+            return false
+        }
+    }
+
+    /// Bay is currently receiving a RAID 1 rebuild copy (running or paused).
+    var receivingCopy: Bool {
+        switch self {
+        case .rebuilding, .rebuildingPaused:
+            return true
+        case .online, .empty, .missing, .blank, .idMismatch, .rejected, .predictiveFailure,
+             .failed, .spare, .notParticipating, .verifying, .migrating, .verifyingPaused,
+             .unknown:
+            return false
+        }
+    }
+
+    /// Drive set aside by the controller that won't start an automatic rebuild on its own.
+    var needsManualRebuild: Bool {
+        switch self {
+        case .blank, .spare, .notParticipating:
+            return true
+        case .online, .rebuilding, .empty, .missing, .idMismatch, .rejected,
+             .predictiveFailure, .failed, .verifying, .migrating, .rebuildingPaused,
+             .verifyingPaused, .unknown:
+            return false
+        }
+    }
+
+    /// Unused drive that a manual RAID 1 rebuild can copy onto.
+    var rebuildTarget: Bool {
+        switch self {
+        case .blank, .idMismatch, .rejected, .spare, .notParticipating:
+            return true
+        case .online, .rebuilding, .empty, .missing, .predictiveFailure, .failed,
+             .verifying, .migrating, .rebuildingPaused, .verifyingPaused, .unknown:
+            return false
+        }
+    }
+
+    /// Set-aside state a previously-active drive takes after a controller-initiated member swap.
+    var memberSwapCandidate: Bool {
+        switch self {
+        case .blank, .rejected, .notParticipating:
+            return true
+        case .online, .rebuilding, .empty, .missing, .idMismatch, .predictiveFailure,
+             .failed, .spare, .verifying, .migrating, .rebuildingPaused, .verifyingPaused,
+             .unknown:
+            return false
+        }
+    }
+
+    /// Counted as online in the overview summary: holdsCopy plus Spare.
+    var countsAsOnline: Bool {
+        switch self {
+        case .online, .predictiveFailure, .spare, .verifying, .migrating, .verifyingPaused:
+            return true
+        case .rebuilding, .empty, .missing, .blank, .idMismatch, .rejected, .failed,
+             .notParticipating, .rebuildingPaused, .unknown:
+            return false
+        }
+    }
+
+    /// Whether a disk in this state can be reconfigured into `mode` (matches the original app).
+    func modeChangeAllowed(for mode: TargetMode) -> Bool {
+        switch self {
+        case .online, .rebuilding, .blank:
+            return true
+        case .spare:
+            return mode != .individual
+        case .empty, .missing, .idMismatch, .rejected, .predictiveFailure, .failed,
+             .notParticipating, .verifying, .migrating, .rebuildingPaused, .verifyingPaused,
+             .unknown:
+            return false
+        }
+    }
+
+    /// Severity when a bay transitions into this state in the event log.
+    var eventSeverity: EventSeverity {
+        switch self {
+        case .online, .spare:
+            return .info
+        case .missing, .idMismatch, .rejected, .predictiveFailure, .failed:
+            return .critical
+        case .rebuilding, .empty, .blank, .notParticipating, .verifying, .migrating,
+             .rebuildingPaused, .verifyingPaused, .unknown:
+            return .warning
+        }
+    }
+
+    /// Badge and status-label tone in the GUI (green / orange / red).
+    var tone: Tone {
+        switch self {
+        case .online, .spare:
+            return .ok
+        case .rebuilding, .blank, .rejected, .predictiveFailure, .notParticipating,
+             .verifying, .migrating, .rebuildingPaused, .verifyingPaused:
+            return .warning
+        case .empty, .missing, .idMismatch, .failed, .unknown:
+            return .problem
+        }
+    }
+}
+
+func volumeStatusText(_ s: UInt8) -> String { VolumeState(raw: s).text }
+func diskStatusText(_ s: UInt8) -> String { DiskState(raw: s).text }
+func diskStatusDisplay(_ s: UInt8) -> String { DiskState(raw: s).displayText }
 func diskStatusExplanation(_ s: UInt8, degradedRAID1: Bool) -> String? {
-    switch s {
-    case 4: return degradedRAID1
-        ? "The G-RAID isn't using this drive. Its contents haven't been erased, and it may hold changes the other drive doesn't have."
-        : "The G-RAID isn't using this drive. Its contents haven't been erased."
-    case 6: return "The G-RAID is checking this drive. It's re-admitted if it missed no changes while it was out."
-    default: return nil
-    }
+    DiskState(raw: s).explanation(degradedRAID1: degradedRAID1)
 }
 
 func vhddReasonText(_ r: UInt8) -> String {
@@ -491,6 +826,7 @@ struct Capabilities {
 struct Volume {
     let raw: [UInt8]
     var status: UInt8 { raw[0] }
+    var state: VolumeState { VolumeState(raw: status) }
     var mode: UInt8 { raw[1] }
     var stripeSize: UInt8 { raw[2] }
     var bytesPerBlock: UInt16 { raw.u16be(6) }
@@ -512,6 +848,7 @@ struct Port {
     let index: Int
     let raw: [UInt8]
     var status: UInt8 { raw[0] }
+    var state: DiskState { DiskState(raw: status) }
     var order: UInt8 { raw[1] }
     var model: String { raw.ataString(4, 40) }
     var serial: String { raw.ataString(44, 20) }
@@ -533,7 +870,7 @@ struct DiskStatus {
     }
     /// Bays with a disk in them: skips Empty (2) and zero-filled slots that decode as "Online".
     var presentPorts: [Port] {
-        validPorts.filter { p in p.status != 2 && !(p.status == 0 && p.totalBlocks == 0 && p.model.isEmpty) }
+        validPorts.filter { p in p.state != .empty && !(p.state == .online && p.totalBlocks == 0 && p.model.isEmpty) }
     }
 }
 
@@ -710,34 +1047,34 @@ enum ReplaceStep: Equatable {
     }
 }
 
-/// `volumeStatus` is the effective status; `bays` holds each bay's disk status, nil when empty.
+/// `volume` is the effective status; `bays` holds each bay's disk state, nil when empty.
 /// Nil when nothing needs replacing, or when no copy survives (Broken: a rebuild can't help).
-func computeReplaceStep(mode: UInt8, volumeStatus: UInt8, bays: [UInt8?]) -> ReplaceStep? {
+func computeReplaceStep(mode: UInt8, volume: VolumeState, bays: [DiskState?]) -> ReplaceStep? {
     guard mode == 2 else { return nil }
-    let receiving = bays.firstIndex { $0 == 1 || $0 == 0x11 }
-    switch volumeStatus {
-    case 2: return .copying(bay: receiving)
-    case 8: return .paused(bay: receiving)
-    case 3: return .failed(bay: receiving)
+    let receiving = bays.firstIndex { $0?.receivingCopy == true }
+    switch volume {
+    case .rebuilding: return .copying(bay: receiving)
+    case .rebuildingPaused: return .paused(bay: receiving)
+    case .rebuildFailed: return .failed(bay: receiving)
     default: break
     }
-    if let b = receiving { return bays[b] == 0x11 ? .paused(bay: b) : .copying(bay: b) }
-    guard volumeStatus == 1 else { return nil }
-    if let b = bays.firstIndex(where: { $0 == 8 }) { return .remove(bay: b) }
-    if let b = bays.firstIndex(where: { $0 == nil || $0 == 3 }) { return .insert(bay: b) }
-    if let b = bays.firstIndex(where: { $0 == 6 }) { return .checking(bay: b) }
+    if let b = receiving { return bays[b] == .rebuildingPaused ? .paused(bay: b) : .copying(bay: b) }
+    guard volume == .degraded else { return nil }
+    if let b = bays.firstIndex(where: { $0 == .failed }) { return .remove(bay: b) }
+    if let b = bays.firstIndex(where: { $0 == nil || $0 == .missing }) { return .insert(bay: b) }
+    if let b = bays.firstIndex(where: { $0 == .rejected }) { return .checking(bay: b) }
     // A drive from elsewhere (ID Mismatch) starts the copy by itself (0x636A); a Blank, Spare or
     // non-participating drive doesn't, even when reinserted (seen on hardware 2026-11-08).
-    if let b = bays.firstIndex(where: { $0 == 5 }) { return .waiting(bay: b) }
-    if let b = bays.firstIndex(where: { $0 == 4 || $0 == 9 || $0 == 0xA }) { return .needsRebuild(bay: b) }
+    if let b = bays.firstIndex(where: { $0 == .idMismatch }) { return .waiting(bay: b) }
+    if let b = bays.firstIndex(where: { $0?.needsManualRebuild == true }) { return .needsRebuild(bay: b) }
     return nil
 }
 
 /// Which drive a RAID 1 is running on, by serial: the only Online member while it's degraded.
 /// Nil when that isn't a single drive (both Online, rebuilding, or not RAID 1).
-func soleActiveMember(mode: UInt8, volumeStatus: UInt8, disks: DiskStatus) -> (bay: Int, serial: String)? {
-    guard mode == 2, volumeStatus == 1 else { return nil }
-    let online = disks.presentPorts.filter { $0.status == 0 }
+func soleActiveMember(mode: UInt8, volume: VolumeState, disks: DiskStatus) -> (bay: Int, serial: String)? {
+    guard mode == 2, volume == .degraded else { return nil }
+    let online = disks.presentPorts.filter { $0.state == .online }
     guard online.count == 1, let p = online.first, !p.serial.isEmpty else { return nil }
     return (p.index, p.serial)
 }
@@ -747,7 +1084,7 @@ func soleActiveMember(mode: UInt8, volumeStatus: UInt8, disks: DiskStatus) -> (b
 /// controller did this by itself and the writes made in the meantime were lost.
 func isMemberSwap(previousSerial: String?, now: (bay: Int, serial: String)?, disks: DiskStatus) -> Bool {
     guard let prev = previousSerial, let now, now.serial != prev else { return false }
-    return disks.presentPorts.contains { $0.serial == prev && [4, 6, 0xA].contains($0.status) }
+    return disks.presentPorts.contains { $0.serial == prev && $0.state.memberSwapCandidate }
 }
 
 /// The smallest drive, in blocks, that can take a RAID 1 member's place: the controller reserves
@@ -760,12 +1097,9 @@ func rebuildEstimate(volumeBytes: Double) -> TimeInterval { volumeBytes / 1e12 *
 /// The volume status to show. For RAID 1 the controller can keep saying Online while a member is
 /// Missing; the original then reports Degraded (a copy survives) or Broken (none does). A member
 /// that is Failed, ID Mismatch or Rejected holds no usable copy either, so it counts the same.
-func effectiveVolumeStatus(mode: UInt8, volumeStatus: UInt8, portStatuses: [UInt8]) -> UInt8 {
-    let lost: Set<UInt8> = [3, 5, 6, 8]
-    // Still a full copy: Online, Predictive Failure (failing but readable), Verifying, Migrating.
-    let holdsCopy: Set<UInt8> = [0, 7, 0xB, 0xC, 0x1B]
-    guard mode == 2, volumeStatus == 0, portStatuses.contains(where: lost.contains) else { return volumeStatus }
-    return portStatuses.contains(where: holdsCopy.contains) ? 1 : 0x11
+func effectiveVolumeStatus(mode: UInt8, volume: VolumeState, ports: [DiskState]) -> VolumeState {
+    guard mode == 2, volume == .online, ports.contains(where: \.lostCopy) else { return volume }
+    return ports.contains(where: \.holdsCopy) ? .degraded : .broken
 }
 
 // MARK: - Drive labels
@@ -820,11 +1154,9 @@ func modeChangeProblem(mode: TargetMode, name: String, disks: DiskStatus) -> Str
     let present = disks.presentPorts
     if mode != .individual && present.count < 2 { return "RAID 0 and RAID 1 need two disks; found \(present.count)." }
     if present.isEmpty { return "No disks are installed." }
-    // Online, Rebuilding, Blank; for RAID 0/1 the original also takes a Spare.
-    let ok: Set<UInt8> = mode == .individual ? [0, 1, 4] : [0, 1, 4, 9]
-    if let bad = present.first(where: { !ok.contains($0.status) }) {
+    if let bad = present.first(where: { !$0.state.modeChangeAllowed(for: mode) }) {
         let allowed = mode == .individual ? "Online, Rebuilding or Blank" : "Online, Rebuilding, Spare or Blank"
-        return "Disk \(bad.index + 1) is \(diskStatusText(bad.status)). Only \(allowed) disks can be reconfigured."
+        return "Disk \(bad.index + 1) is \(bad.state.text). Only \(allowed) disks can be reconfigured."
     }
     // Individual mode has no array name (the original disables the field).
     guard mode != .individual else { return nil }
@@ -858,14 +1190,14 @@ func modeChangePayload(mode: TargetMode, name: String, disks: DiskStatus) -> [UI
 func rebuildProblem(caps: Capabilities, raid: RaidStatus, disks: DiskStatus, source: Int) -> String? {
     guard caps.currentMode == 2 else { return "A rebuild only applies to Protected (RAID 1). This G-RAID is \(modeText(caps.currentMode))." }
     let volume = raid.volume(0)
-    guard volume.status == 1 else { return "The array is \(volumeStatusText(volume.status)), not Degraded, so there's nothing to rebuild." }
+    guard volume.state == .degraded else { return "The array is \(volume.state.text), not Degraded, so there's nothing to rebuild." }
     guard source == 0 || source == 1 else { return "The source must be Bay 1 or Bay 2." }
     let present = disks.presentPorts
     guard let src = present.first(where: { $0.index == source }) else { return "Bay \(source + 1) is empty; the source must hold the good copy." }
-    guard src.status == 0 else { return "Bay \(source + 1) is \(diskStatusText(src.status)). The source must be Online: it's the copy that's kept." }
+    guard src.state == .online else { return "Bay \(source + 1) is \(src.state.text). The source must be Online: it's the copy that's kept." }
     guard let dst = present.first(where: { $0.index == 1 - source }) else { return "Bay \(2 - source) is empty. Insert the drive to copy onto first." }
-    guard [4, 5, 6, 9, 0xA].contains(dst.status) else {
-        return "Bay \(2 - source) is \(diskStatusText(dst.status)). Only a Blank, Rejected, ID Mismatch, Spare or Not Participating drive can be copied onto."
+    guard dst.state.rebuildTarget else {
+        return "Bay \(2 - source) is \(dst.state.text). Only a Blank, Rejected, ID Mismatch, Spare or Not Participating drive can be copied onto."
     }
     let need = replacementMinBlocks(volumeBlocks: volume.totalBlocks)
     guard dst.totalBlocks >= need else {
@@ -1074,9 +1406,9 @@ enum ModeChangeExpectation: Equatable {
                 .trimmingCharacters(in: .whitespaces)
             return caps.raidSetName == expected
         case .rebuild(let targetBay):
-            if raid.volume(0).status == 2 { return true }
+            if raid.volume(0).state == .rebuilding { return true }
             if let port = disks.presentPorts.first(where: { $0.index == targetBay }),
-               port.status == 1 || port.status == 0x11 { return true }
+               port.state.receivingCopy { return true }
             return false
         }
     }
@@ -1087,8 +1419,8 @@ enum ModeChangeExpectation: Equatable {
             let name = caps.raidSetName.isEmpty ? "unnamed" : "“\(caps.raidSetName)”"
             return "\(modeText(caps.currentMode)) (\(name))"
         case .rebuild(let targetBay):
-            let vol = volumeStatusText(raid.volume(0).status)
-            let bay = disks.presentPorts.first(where: { $0.index == targetBay }).map { diskStatusText($0.status) } ?? "Empty"
+            let vol = raid.volume(0).state.text
+            let bay = disks.presentPorts.first(where: { $0.index == targetBay }).map(\.state.text) ?? "Empty"
             return "\(modeText(caps.currentMode)), \(vol), Bay \(targetBay + 1) \(bay)"
         }
     }

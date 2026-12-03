@@ -31,13 +31,15 @@ func openDiskUtility() {
     NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Disk Utility.app"))
 }
 
-func diskStatusColor(_ s: UInt8) -> Color {
-    switch s {
-    case 0, 9: return .green
-    case 1, 4, 6, 7, 0xA, 0xB, 0xC, 0x11, 0x1B: return .orange
-    default: return .red
+func diskStatusColor(_ state: DiskState) -> Color {
+    switch state.tone {
+    case .ok: return .green
+    case .warning: return .orange
+    case .problem: return .red
     }
 }
+
+func diskStatusColor(_ s: UInt8) -> Color { diskStatusColor(DiskState(raw: s)) }
 
 // MARK: - Surfaces
 
@@ -453,8 +455,7 @@ struct OverviewPanel: View {
 
     private var disksText: String {
         let present = unit.disks.presentPorts
-        // Working drives: Online, Spare, and ones still answering while failing, verifying or migrating.
-        let ok = present.filter { [0, 7, 9, 0xB, 0xC, 0x1B].contains($0.status) }.count
+        let ok = present.filter(\.state.countsAsOnline).count
         return "\(ok) of \(max(2, present.count)) online"
     }
 
@@ -725,7 +726,7 @@ struct DriveBay: View {
                     .popover(isPresented: $popup.open, arrowEdge: .trailing) { details }
                 if let note {
                     Label { Text(note.text).fixedSize(horizontal: false, vertical: true) } icon: {
-                        SpinningSymbol(name: note.symbol, spinning: port?.status == 1 && unit.isActive).foregroundStyle(note.color)
+                        SpinningSymbol(name: note.symbol, spinning: port?.state == .rebuilding && unit.isActive).foregroundStyle(note.color)
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -739,7 +740,7 @@ struct DriveBay: View {
 
     private var circleColor: Color {
         guard let p = port else { return lastSeen == nil ? Color.secondary.opacity(0.45) : .red }
-        return diskStatusColor(p.status)
+        return diskStatusColor(p.state)
     }
 
     // MARK: Facts
@@ -752,19 +753,19 @@ struct DriveBay: View {
     }
 
     /// No drive is answering in this bay: empty, or a member the controller lost.
-    private var isAbsent: Bool { port == nil || port?.status == 3 }
-    private var isFailed: Bool { port.map { $0.status == 8 } ?? false }
+    private var isAbsent: Bool { port == nil || port?.state == .missing }
+    private var isFailed: Bool { port?.state == .failed }
 
-    private var statusText: String { port.map { diskStatusDisplay($0.status) } ?? (lastSeen == nil ? "Empty" : "Missing") }
+    private var statusText: String { port?.state.displayText ?? (lastSeen == nil ? "Empty" : "Missing") }
 
     /// This bay is receiving a rebuild whose position is known: the card shows the progress.
     private var copyProgress: RebuildPosition? {
-        guard let p = port, p.status == 1 || p.status == 0x11 else { return nil }
+        guard let p = port, p.state.receivingCopy else { return nil }
         return unit.rebuild
     }
-    private var statusColor: Color { port.map { diskStatusColor($0.status) } ?? (lastSeen == nil ? .secondary : .red) }
+    private var statusColor: Color { port.map { diskStatusColor($0.state) } ?? (lastSeen == nil ? .secondary : .red) }
 
-    private var sizes: [Double] { unit.disks.presentPorts.filter { $0.status != 3 }.map(\.capacityBytes) }
+    private var sizes: [Double] { unit.disks.presentPorts.filter { $0.state != .missing }.map(\.capacityBytes) }
 
     private var sizeText: String {
         guard let id = identity else { return "" }
@@ -772,10 +773,10 @@ struct DriveBay: View {
     }
 
     private var role: String? {
-        if port?.status == 9 { return "Spare" }
-        if port?.status == 0xA { return "Not in the array" }
+        if port?.state == .spare { return "Spare" }
+        if port?.state == .notParticipating { return "Not in the array" }
         guard identity != nil else { return nil }
-        let n = max(2, unit.disks.presentPorts.filter { $0.status != 9 }.count)
+        let n = max(2, unit.disks.presentPorts.filter { $0.state != .spare }.count)
         let was = isAbsent ? "Was " : ""
         switch unit.currentTarget {
         case .raid0?: return "\(was)\(was.isEmpty ? "Disk" : "disk") \(bay + 1) of \(n) · RAID 0"
@@ -791,14 +792,14 @@ struct DriveBay: View {
     private var note: (text: String, symbol: String, color: Color)? {
         let mode = unit.currentTarget
         if let p = port, mode == .raid1 {
-            let degraded = unit.raid.volume(0).status == 1
-            switch p.status {
-            case 4:
+            let degraded = unit.raid.volume(0).state == .degraded
+            switch p.state {
+            case .blank:
                 // Short under the card; the full explanation is in the drive's details.
                 return (degraded ? "Set aside, not erased. May hold newer changes." : "Set aside, not erased.", "info.circle", .orange)
-            case 6:
+            case .rejected:
                 return ("Checking this drive…", "hourglass", .secondary)
-            case 5:
+            case .idMismatch:
                 return ("This drive is from another set. The G-RAID erases it for the copy, which starts by itself.", "exclamationmark.triangle.fill", .orange)
             default: break
             }
@@ -821,8 +822,8 @@ struct DriveBay: View {
                     : ("Replace this drive. Its files can't be read.", "exclamationmark.triangle.fill", .red)
             }
         }
-        if port?.status == 7 { return ("Expected to fail soon. Back up, then replace it.", "exclamationmark.triangle.fill", .orange) }
-        if port?.status == 1 && copyProgress == nil {
+        if port?.state == .predictiveFailure { return ("Expected to fail soon. Back up, then replace it.", "exclamationmark.triangle.fill", .orange) }
+        if port?.state == .rebuilding && copyProgress == nil {
             return ("Receiving the copy. Leave it connected.", "arrow.triangle.2.circlepath", .orange)
         }
         if let p = port, mode == .raid0 || mode == .raid1, disksMismatched(sizes), let lo = sizes.min() {
@@ -904,7 +905,7 @@ struct DriveBay: View {
                         // No dot: the bay number beside the card already shows the colour. The
                         // word takes it too, except for a normal Online.
                         Text(statusText).font(.caption.weight(.medium))
-                            .foregroundStyle(port?.status == 0 ? Color.primary : statusColor)
+                            .foregroundStyle(port?.state == .online ? Color.primary : statusColor)
                         if let role { Text(role).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                     }
                 }
@@ -964,7 +965,7 @@ struct DriveBay: View {
                 }
                 .font(.callout)
             }
-            if let p = port, let full = diskStatusExplanation(p.status, degradedRAID1: unit.raid.volume(0).status == 1) {
+            if let p = port, let full = p.state.explanation(degradedRAID1: unit.raid.volume(0).state == .degraded) {
                 Text(full).font(.callout).fixedSize(horizontal: false, vertical: true)
             } else if let note {
                 Text(note.text).font(.callout).fixedSize(horizontal: false, vertical: true)

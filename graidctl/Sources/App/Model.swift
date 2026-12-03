@@ -44,28 +44,26 @@ struct Unit: Identifiable {
         var rank: Int { self == .good ? 0 : self == .attention ? 1 : 2 } }
 
     var health: Health {
-        let ports = disks.presentPorts.map(\.status)
+        let ports = disks.presentPorts.map(\.state)
         if caps.currentMode == 0xF || caps.currentMode == 0x10 { return .bad }
-        if ports.contains(where: { [3, 5, 6, 8].contains($0) }) { return .bad } // missing, ID mismatch, rejected, failed
-        if ports.contains(7) { return .attention }                                // predictive failure
+        if ports.contains(where: \.lostCopy) { return .bad }
+        if ports.contains(.predictiveFailure) { return .attention }
         if caps.currentMode == 0 { return ports.isEmpty ? .attention : .good }
-        switch volumeStatus {
-        case 0: return .good
-        case 3, 4, 7, 0x11: return .bad
-        default: return .attention
-        }
+        if volumeStatus == .online { return .good }
+        if volumeStatus.isFailed { return .bad }
+        return .attention
     }
 
     var statusText: String {
         if caps.currentMode == 0xF || caps.currentMode == 0x10 { return vhddReasonText(raid.vhddReason) }
-        if caps.currentMode == 0 { return disks.presentPorts.allSatisfy { $0.status == 0 } ? "Online" : "Check disks" }
-        return volumeStatusText(volumeStatus)
+        if caps.currentMode == 0 { return disks.presentPorts.allSatisfy { $0.state == .online } ? "Online" : "Check disks" }
+        return volumeStatus.text
     }
 
     /// The volume status, corrected for a RAID 1 member the controller reports Missing.
-    var volumeStatus: UInt8 {
-        effectiveVolumeStatus(mode: caps.currentMode, volumeStatus: raid.volume(0).status,
-                              portStatuses: disks.presentPorts.map(\.status))
+    var volumeStatus: VolumeState {
+        effectiveVolumeStatus(mode: caps.currentMode, volume: raid.volume(0).state,
+                              ports: disks.presentPorts.map(\.state))
     }
 
     var capacityText: String {
@@ -92,15 +90,15 @@ struct Unit: Identifiable {
 
     var currentTarget: TargetMode? { TargetMode(rawValue: caps.currentMode) }
 
-    /// Each of the two bays' disk status, nil when the bay is empty.
-    var bayStatuses: [UInt8?] {
+    /// Each of the two bays' disk state, nil when the bay is empty.
+    var bayStatuses: [DiskState?] {
         let present = disks.presentPorts
-        return (0..<2).map { i in present.first { $0.index == i }?.status }
+        return (0..<2).map { i in present.first { $0.index == i }?.state }
     }
 
     /// Where replacing a RAID 1 drive stands, or nil when nothing needs replacing.
     var replaceStep: ReplaceStep? {
-        computeReplaceStep(mode: caps.currentMode, volumeStatus: volumeStatus, bays: bayStatuses)
+        computeReplaceStep(mode: caps.currentMode, volume: volumeStatus, bays: bayStatuses)
     }
 
     /// The mirrored volume's size, and the smallest drive that can replace a member.
@@ -112,9 +110,9 @@ struct Unit: Identifiable {
     var usedBytes: Double { volumes.reduce(0) { $0 + $1.used } }
 
     // The controller never reports rebuild progress (FIRMWARE.md "Rebuild"), only the status.
-    var isBusy: Bool { [2, 5, 6, 8, 9].contains(raid.volume(0).status) }
+    var isBusy: Bool { raid.volume(0).state.isBusy }
     /// The controller is working right now: rebuilding, migrating or verifying, not paused.
-    var isActive: Bool { [2, 5, 6].contains(raid.volume(0).status) }
+    var isActive: Bool { raid.volume(0).state.isActive }
 
     /// Why a mode change can't run on this unit right now, or nil.
     var modeChangeBlocker: String? {
@@ -447,11 +445,11 @@ final class AppModel: ObservableObject {
     private func trackActiveMember(_ units: [Unit]) {
         for u in units {
             let key = "activeMember." + u.id, swapKey = "memberSwap." + u.id
-            if u.caps.currentMode == 2, u.raid.volume(0).status == 0,
-               u.disks.presentPorts.filter({ $0.status == 0 }).count >= 2 {
+            if u.caps.currentMode == 2, u.raid.volume(0).state == .online,
+               u.disks.presentPorts.filter({ $0.state == .online }).count >= 2 {
                 UserDefaults.standard.removeObject(forKey: swapKey)   // back in sync: nothing to warn about
             }
-            guard let now = soleActiveMember(mode: u.caps.currentMode, volumeStatus: u.raid.volume(0).status, disks: u.disks) else { continue }
+            guard let now = soleActiveMember(mode: u.caps.currentMode, volume: u.raid.volume(0).state, disks: u.disks) else { continue }
             let previous = UserDefaults.standard.string(forKey: key)
             if isMemberSwap(previousSerial: previous, now: now, disks: u.disks) {
                 let old = u.disks.presentPorts.first { $0.serial == previous }
@@ -567,7 +565,7 @@ final class AppModel: ObservableObject {
             var drives = knownDrives[u.id] ?? [:]
             if knownDrives[u.id] == nil { _ = lastSeenDrive(unit: u.id, bay: 0); drives = knownDrives[u.id] ?? [:] }
             let before = drives
-            for p in u.disks.presentPorts where p.status != 3 && !p.model.isEmpty && !p.serial.isEmpty {
+            for p in u.disks.presentPorts where p.state != .missing && !p.model.isEmpty && !p.serial.isEmpty {
                 drives[String(p.index)] = KnownDrive(model: p.model, serial: p.serial, bytes: p.capacityBytes)
             }
             guard drives != before else { continue }
@@ -706,7 +704,7 @@ final class AppModel: ObservableObject {
                                 caps: caps, raid: raid, disks: disks)
                 unit.partitions = partitions(onWholeDisk: c.bsdName)
                 // Only while a RAID 1 copy runs or is paused: 16 one-byte reads of controller RAM.
-                if caps.currentMode == 2, [2, 8].contains(raid.volume(0).status) {
+                if caps.currentMode == 2, raid.volume(0).state.isRebuilding {
                     unit.rebuild = readRebuildPosition(dev: dev, caps: caps)
                 }
                 units[caps.uniqueID] = unit

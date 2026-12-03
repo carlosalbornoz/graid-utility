@@ -272,10 +272,10 @@ func selfTest() -> Bool {
                                           payload: rebuildPayload(source: 0, name: rc.raidSetName, disks: rd),
                                           expecting: .rebuild(targetBay: 1))
         let (_, rr2, rd2) = try! fetchAll(rdev)
-        let st2 = rd2.presentPorts.map(\.status)
+        let st2 = rd2.presentPorts.map(\.state)
         check("simulator rebuild: ends Rebuilding with target bay receiving copy",
-              rout == .accepted && rr2.volume(0).status == 2 && st2 == [0, 1]
-              && computeReplaceStep(mode: 2, volumeStatus: rr2.volume(0).status, bays: st2.map { Optional($0) }) == .copying(bay: 1))
+              rout == .accepted && rr2.volume(0).state == .rebuilding && st2 == [.online, .rebuilding]
+              && computeReplaceStep(mode: 2, volume: rr2.volume(0).state, bays: st2.map { Optional($0) }) == .copying(bay: 1))
         // Rebuild whose ack stays in-process (P1 for rebuild): B0 sent once, accepted from re-read.
         let rbusy = degradedRAID1Sim()
         let rbusyDev = Device(simulator: rbusy)
@@ -353,27 +353,27 @@ func selfTest() -> Bool {
     let ind = unitNames([(id: "68ca4ea78d27834a", arrayName: "", product: "G-RAID with Thunderbolt"),
                          (id: "1122334455667788", arrayName: "Backup", product: "G-RAID with Thunderbolt")])
     check("names: Individual mode uses the product name", ind["68ca4ea78d27834a"] == "G-RAID with Thunderbolt" && ind["1122334455667788"] == "Backup")
-    check("replace: a returning drive is being checked", computeReplaceStep(mode: 2, volumeStatus: 1, bays: [6, 0]) == .checking(bay: 0))
-    check("replace: a set-aside drive needs a manual rebuild", computeReplaceStep(mode: 2, volumeStatus: 1, bays: [0, 4]) == .needsRebuild(bay: 1))
+    check("replace: a returning drive is being checked", computeReplaceStep(mode: 2, volume: .degraded, bays: [.rejected, .online]) == .checking(bay: 0))
+    check("replace: a set-aside drive needs a manual rebuild", computeReplaceStep(mode: 2, volume: .degraded, bays: [.online, .blank]) == .needsRebuild(bay: 1))
     check("names: Blank is shown as Not in use", diskStatusDisplay(4) == "Not in use" && diskStatusText(4) == "Blank")
     do {
         var d = ControllerSimulator.capturedDisks
         d[4] = 0; d[4 + 76] = 4          // bay 1 Online, bay 2 Blank
         let ds = DiskStatus(raw: d)
-        let active = soleActiveMember(mode: 2, volumeStatus: 1, disks: ds)
+        let active = soleActiveMember(mode: 2, volume: .degraded, disks: ds)
         let serials = ds.presentPorts.map(\.serial)
         check("swap: the sole Online member is found", active?.bay == 0 && active?.serial == serials[0])
         check("swap: running on another drive while the old one is set aside", isMemberSwap(previousSerial: serials[1], now: active, disks: ds))
         check("swap: same drive is no swap", !isMemberSwap(previousSerial: serials[0], now: active, disks: ds))
-        check("swap: no sole member while both are Online", soleActiveMember(mode: 2, volumeStatus: 0, disks: DiskStatus(raw: ControllerSimulator.capturedDisks)) == nil)
+        check("swap: no sole member while both are Online", soleActiveMember(mode: 2, volume: .online, disks: DiskStatus(raw: ControllerSimulator.capturedDisks)) == nil)
     }
-    check("replace: missing copy asks for a drive", computeReplaceStep(mode: 2, volumeStatus: 1, bays: [0, nil]) == .insert(bay: 1))
-    check("replace: failed drive must come out first", computeReplaceStep(mode: 2, volumeStatus: 1, bays: [8, 0]) == .remove(bay: 0))
-    check("replace: a foreign drive waits for the copy", computeReplaceStep(mode: 2, volumeStatus: 1, bays: [0, 5]) == .waiting(bay: 1))
-    check("replace: copying names the receiving bay", computeReplaceStep(mode: 2, volumeStatus: 2, bays: [0, 1]) == .copying(bay: 1))
-    check("replace: paused and failed", computeReplaceStep(mode: 2, volumeStatus: 8, bays: [0, 0x11]) == .paused(bay: 1) && computeReplaceStep(mode: 2, volumeStatus: 3, bays: [0, 0]) == .failed(bay: nil))
-    check("replace: nothing to do when online", computeReplaceStep(mode: 2, volumeStatus: 0, bays: [0, 0]) == nil)
-    check("replace: no guide when no copy survives", computeReplaceStep(mode: 2, volumeStatus: 0x11, bays: [8, nil]) == nil)
+    check("replace: missing copy asks for a drive", computeReplaceStep(mode: 2, volume: .degraded, bays: [.online, nil]) == .insert(bay: 1))
+    check("replace: failed drive must come out first", computeReplaceStep(mode: 2, volume: .degraded, bays: [.failed, .online]) == .remove(bay: 0))
+    check("replace: a foreign drive waits for the copy", computeReplaceStep(mode: 2, volume: .degraded, bays: [.online, .idMismatch]) == .waiting(bay: 1))
+    check("replace: copying names the receiving bay", computeReplaceStep(mode: 2, volume: .rebuilding, bays: [.online, .rebuilding]) == .copying(bay: 1))
+    check("replace: paused and failed", computeReplaceStep(mode: 2, volume: .rebuildingPaused, bays: [.online, .rebuildingPaused]) == .paused(bay: 1) && computeReplaceStep(mode: 2, volume: .rebuildFailed, bays: [.online, .online]) == .failed(bay: nil))
+    check("replace: nothing to do when online", computeReplaceStep(mode: 2, volume: .online, bays: [.online, .online]) == nil)
+    check("replace: no guide when no copy survives", computeReplaceStep(mode: 2, volume: .broken, bays: [.failed, nil]) == nil)
     // --- RAM reads (GetRegister) ---
     let gr = Command.getRegister(address: 0x060B)
     check("getRegister packet", gr.control == [0x00, 0x04, 0x00, 0x00] && gr.command == [0x50, 0xCF, 0x06, 0x0B] && gr.replyLength == 1)
@@ -424,7 +424,7 @@ func selfTest() -> Bool {
     check("rebuild payload: source bay 2 onto bay 1", rp[0x1C] == 1 && rp[0x1D] == 0 && Array(rp[0x1E...0x20]) == [2, 5, 5])
     check("rebuild payload: rest as a mode change", Array(rp[0x0C..<0x14]) == [UInt8](repeating: 0, count: 8)
           && Array(rp[0x14..<0x1C]) == [UInt8](repeating: 0xFF, count: 8) && String(decoding: rp[0x5C..<0x62], as: UTF8.self) == "G-RAID")
-    check("replace: not for RAID 0", computeReplaceStep(mode: 1, volumeStatus: 0x11, bays: [0, nil]) == nil)
+    check("replace: not for RAID 0", computeReplaceStep(mode: 1, volume: .broken, bays: [.online, nil]) == nil)
     check("replace: minimum size covers the reserve", arrayBlocks(.raid1, members: [replacementMinBlocks(volumeBlocks: 7_813_922_816)]) == 7_813_922_816)
     check("replace: 4 TB mirror takes about 8 hours", abs(rebuildEstimate(volumeBytes: 4.0e12) - 8 * 3600) < 1)
     check("capacity: same-model disks a few sectors apart aren't mismatched", !disksMismatched([4_000_787_030_016, 4_000_785_104_896]))
@@ -481,13 +481,127 @@ func selfTest() -> Bool {
           volumeJobs(mode: .individual, name: "D", format: .apfs, disks: ["disk10", "disk2"]).map(\.disk) == ["disk2", "disk10"])
     check("spare: accepted for RAID 1", modeChangeProblem(mode: .raid1, name: "G-RAID", disks: diskStatus([0, 9])) == nil)
     check("spare: refused for Individual", modeChangeProblem(mode: .individual, name: "", disks: diskStatus([0, 9])) != nil)
-    check("raid1 status: Online with a Missing member reads Degraded", effectiveVolumeStatus(mode: 2, volumeStatus: 0, portStatuses: [0, 3]) == 1)
-    check("raid1 status: no surviving member reads Broken", effectiveVolumeStatus(mode: 2, volumeStatus: 0, portStatuses: [3, 3]) == 0x11)
-    check("raid1 status: healthy stays Online", effectiveVolumeStatus(mode: 2, volumeStatus: 0, portStatuses: [0, 0]) == 0)
-    check("raid1 status: Online with a Failed member reads Degraded", effectiveVolumeStatus(mode: 2, volumeStatus: 0, portStatuses: [0, 8]) == 1)
-    check("raid1 status: failing-but-readable copy keeps it Degraded, not Broken", effectiveVolumeStatus(mode: 2, volumeStatus: 0, portStatuses: [7, 8]) == 1)
-    check("raid1 status: predictive failure alone stays Online", effectiveVolumeStatus(mode: 2, volumeStatus: 0, portStatuses: [7, 0]) == 0)
-    check("raid0 status: untouched", effectiveVolumeStatus(mode: 1, volumeStatus: 0, portStatuses: [0, 3]) == 0)
+    check("raid1 status: Online with a Missing member reads Degraded", effectiveVolumeStatus(mode: 2, volume: .online, ports: [.online, .missing]) == .degraded)
+    check("raid1 status: no surviving member reads Broken", effectiveVolumeStatus(mode: 2, volume: .online, ports: [.missing, .missing]) == .broken)
+    check("raid1 status: healthy stays Online", effectiveVolumeStatus(mode: 2, volume: .online, ports: [.online, .online]) == .online)
+    check("raid1 status: Online with a Failed member reads Degraded", effectiveVolumeStatus(mode: 2, volume: .online, ports: [.online, .failed]) == .degraded)
+    check("raid1 status: failing-but-readable copy keeps it Degraded, not Broken", effectiveVolumeStatus(mode: 2, volume: .online, ports: [.predictiveFailure, .failed]) == .degraded)
+    check("raid1 status: predictive failure alone stays Online", effectiveVolumeStatus(mode: 2, volume: .online, ports: [.predictiveFailure, .online]) == .online)
+    check("raid0 status: untouched", effectiveVolumeStatus(mode: 1, volume: .online, ports: [.online, .missing]) == .online)
+
+    // --- Typed status table equivalence across all 256 byte values (0x00...0xFF) ---
+    do {
+        let allBytes = (UInt8(0)...UInt8(255))
+        // Reference literal sets copied from the pre-table code (SM4).
+        let refVolBusy: Set<UInt8> = [2, 5, 6, 8, 9]
+        let refVolActive: Set<UInt8> = [2, 5, 6]
+        let refVolRebuilding: Set<UInt8> = [2, 8]
+        let refVolFailed: Set<UInt8> = [3, 4, 7, 0x11]
+        let refBadArray: Set<UInt8> = [1, 3, 4, 7, 0x11]
+        let refVolKnown: [UInt8: String] = [
+            0: "Online", 1: "Degraded", 2: "Rebuilding", 3: "Rebuild Failed", 4: "Data Lost",
+            5: "Migrating", 6: "Verifying", 7: "Verify Failed", 8: "Rebuilding Paused",
+            9: "Verifying Paused", 0x10: "Not Configured", 0x11: "Broken",
+        ]
+
+        let refDiskHoldsCopy: Set<UInt8> = [0, 7, 0xB, 0xC, 0x1B]
+        let refDiskLostCopy: Set<UInt8> = [3, 5, 6, 8]
+        let refDiskReceiving: Set<UInt8> = [1, 0x11]
+        let refDiskNeedsManual: Set<UInt8> = [4, 9, 0xA]
+        let refDiskRebuildTarget: Set<UInt8> = [4, 5, 6, 9, 0xA]
+        let refDiskSwapCandidate: Set<UInt8> = [4, 6, 0xA]
+        let refDiskCountsOnline: Set<UInt8> = [0, 7, 9, 0xB, 0xC, 0x1B]
+        let refModeIndividual: Set<UInt8> = [0, 1, 4]
+        let refModeRAID: Set<UInt8> = [0, 1, 4, 9]
+        let refBadDisk: Set<UInt8> = [3, 5, 6, 7, 8]
+        let refDiskGreen: Set<UInt8> = [0, 9]
+        let refDiskOrange: Set<UInt8> = [1, 4, 6, 7, 0xA, 0xB, 0xC, 0x11, 0x1B]
+        let refDiskKnown: [UInt8: String] = [
+            0: "Online", 1: "Rebuilding", 2: "Empty", 3: "Missing", 4: "Blank",
+            5: "ID Mismatch", 6: "Rejected", 7: "Predictive Failure", 8: "Failed",
+            9: "Spare", 0xA: "Not Participating", 0xB: "Verifying", 0xC: "Migrating",
+            0x11: "Rebuilding Paused", 0x1B: "Verifying Paused",
+        ]
+
+        check("VolumeState: raw round-trip and text for 0x00...0xFF", allBytes.allSatisfy { b in
+            let s = VolumeState(raw: b)
+            let expectedText = refVolKnown[b] ?? "Unknown (\(hex(b)))"
+            let unknownMatches: Bool = {
+                if refVolKnown[b] != nil { return true }
+                if case .unknown(let raw) = s { return raw == b }
+                return false
+            }()
+            return s.rawValue == b && s.text == expectedText && volumeStatusText(b) == expectedText && unknownMatches
+        })
+        check("VolumeState: isBusy matches [2, 5, 6, 8, 9]", allBytes.allSatisfy {
+            VolumeState(raw: $0).isBusy == refVolBusy.contains($0)
+        })
+        check("VolumeState: isActive matches [2, 5, 6]", allBytes.allSatisfy {
+            VolumeState(raw: $0).isActive == refVolActive.contains($0)
+        })
+        check("VolumeState: isRebuilding matches [2, 8]", allBytes.allSatisfy {
+            VolumeState(raw: $0).isRebuilding == refVolRebuilding.contains($0)
+        })
+        check("VolumeState: isFailed matches [3, 4, 7, 0x11]", allBytes.allSatisfy {
+            VolumeState(raw: $0).isFailed == refVolFailed.contains($0)
+        })
+        check("VolumeState: eventSeverity matches badArray [1, 3, 4, 7, 0x11]", allBytes.allSatisfy { b in
+            let expected: EventSeverity = b == 0 ? .info : (refBadArray.contains(b) ? .critical : .warning)
+            return VolumeState(raw: b).eventSeverity == expected
+        })
+
+        check("DiskState: raw round-trip, text and displayText for 0x00...0xFF", allBytes.allSatisfy { b in
+            let s = DiskState(raw: b)
+            let expectedText = refDiskKnown[b] ?? "Unknown (\(hex(b)))"
+            let expectedDisplay = b == 4 ? "Not in use" : b == 6 ? "Checking" : expectedText
+            let unknownMatches: Bool = {
+                if refDiskKnown[b] != nil { return true }
+                if case .unknown(let raw) = s { return raw == b }
+                return false
+            }()
+            return s.rawValue == b && s.text == expectedText && diskStatusText(b) == expectedText
+                && s.displayText == expectedDisplay && diskStatusDisplay(b) == expectedDisplay
+                && (s.explanation(degradedRAID1: false) != nil) == (b == 4 || b == 6)
+                && (s.explanation(degradedRAID1: true) != nil) == (b == 4 || b == 6)
+                && s.explanation(degradedRAID1: true) == diskStatusExplanation(b, degradedRAID1: true)
+                && unknownMatches
+        })
+        check("DiskState: holdsCopy matches [0, 7, 0xB, 0xC, 0x1B]", allBytes.allSatisfy {
+            DiskState(raw: $0).holdsCopy == refDiskHoldsCopy.contains($0)
+        })
+        check("DiskState: lostCopy matches [3, 5, 6, 8]", allBytes.allSatisfy {
+            DiskState(raw: $0).lostCopy == refDiskLostCopy.contains($0)
+        })
+        check("DiskState: receivingCopy matches [1, 0x11]", allBytes.allSatisfy {
+            DiskState(raw: $0).receivingCopy == refDiskReceiving.contains($0)
+        })
+        check("DiskState: needsManualRebuild matches [4, 9, 0xA]", allBytes.allSatisfy {
+            DiskState(raw: $0).needsManualRebuild == refDiskNeedsManual.contains($0)
+        })
+        check("DiskState: rebuildTarget matches [4, 5, 6, 9, 0xA]", allBytes.allSatisfy {
+            DiskState(raw: $0).rebuildTarget == refDiskRebuildTarget.contains($0)
+        })
+        check("DiskState: memberSwapCandidate matches [4, 6, 0xA]", allBytes.allSatisfy {
+            DiskState(raw: $0).memberSwapCandidate == refDiskSwapCandidate.contains($0)
+        })
+        check("DiskState: countsAsOnline matches [0, 7, 9, 0xB, 0xC, 0x1B]", allBytes.allSatisfy {
+            DiskState(raw: $0).countsAsOnline == refDiskCountsOnline.contains($0)
+        })
+        check("DiskState: modeChangeAllowed matches [0, 1, 4] / [0, 1, 4, 9]", allBytes.allSatisfy { b in
+            let s = DiskState(raw: b)
+            return s.modeChangeAllowed(for: .individual) == refModeIndividual.contains(b)
+                && s.modeChangeAllowed(for: .raid0) == refModeRAID.contains(b)
+                && s.modeChangeAllowed(for: .raid1) == refModeRAID.contains(b)
+        })
+        check("DiskState: eventSeverity matches badDisk [3, 5, 6, 7, 8]", allBytes.allSatisfy { b in
+            let expected: EventSeverity = refBadDisk.contains(b) ? .critical : (b == 0 || b == 9 ? .info : .warning)
+            return DiskState(raw: b).eventSeverity == expected
+        })
+        check("DiskState: tone matches diskStatusColor partition", allBytes.allSatisfy { b in
+            let expected: DiskState.Tone = refDiskGreen.contains(b) ? .ok : (refDiskOrange.contains(b) ? .warning : .problem)
+            return DiskState(raw: b).tone == expected
+        })
+    }
     let rf = Command.readFlash(address: 0x1F80)
     check("flash read: query class, opcode 0x20, address >> 7", rf.control == [0x00, 0x04, 0xEF, 0xFF] && rf.command == [0x20, 0x00, 0x00, 0x3F])
     let dump = (try? readFlash(dev: sdev, size: 0x400)) ?? []

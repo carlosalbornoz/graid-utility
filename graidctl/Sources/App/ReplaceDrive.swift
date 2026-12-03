@@ -131,9 +131,9 @@ struct ReplaceDriveSheet: View {
     }
 
     private var removeRow: some View {
-        let failed = unit?.disks.presentPorts.first { $0.index == target && [6, 8].contains($0.status) }
+        let failed = unit?.disks.presentPorts.first { $0.index == target && ($0.state == .failed || $0.state == .rejected) }
         let detail = state(.remove) == .done ? "Removed."
-            : failed.map { "Model \($0.model) · Serial \($0.serial) · \(diskStatusText($0.status))" } ?? "The drive the controller marked as failed."
+            : failed.map { "Model \($0.model) · Serial \($0.serial) · \($0.state.text)" } ?? "The drive the controller marked as failed."
         return StepRow(number: 1, title: "Remove the failed drive from Bay \(target + 1)", detail: detail, state: state(.remove))
     }
 

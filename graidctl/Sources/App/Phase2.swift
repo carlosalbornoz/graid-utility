@@ -211,7 +211,7 @@ enum HealthReport {
         s += "\nDISKS\n"
         for p in unit.disks.presentPorts {
             s += "  Disk \(p.index + 1): \(p.model)\n"
-            s += "          Serial \(p.serial) · \(formatBytes(p.capacityBytes)) · \(diskStatusText(p.status))\n"
+            s += "          Serial \(p.serial) · \(formatBytes(p.capacityBytes)) · \(p.state.text)\n"
         }
         if unit.disks.presentPorts.isEmpty { s += "  No disks reported.\n" }
         let recent = events.filter { $0.unitID == unit.id }.suffix(50)

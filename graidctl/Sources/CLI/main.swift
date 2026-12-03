@@ -87,7 +87,7 @@ func cmdStatus(device: String?, anyProtocol: Bool, verbose: Bool, json: Bool) th
         statusLine = "n/a (individual disks)"
     } else {
         // No percentage: this firmware never fills TagLBA (FIRMWARE.md "Rebuild").
-        statusLine = volumeStatusText(vol.status)
+        statusLine = vol.state.text
     }
     print("RAID Status:   \(statusLine)")
     if caps.currentMode != 0, vol.totalBlocks > 0 {
@@ -95,7 +95,7 @@ func cmdStatus(device: String?, anyProtocol: Bool, verbose: Bool, json: Bool) th
     }
     print("Disks:         \(disks.disks) of \(disks.ports) ports")
     for p in disks.presentPorts {
-        print("  Disk \(p.index + 1): \(diskStatusText(p.status))  \(p.model)  S/N \(p.serial)  \(formatBytes(p.capacityBytes))")
+        print("  Disk \(p.index + 1): \(p.state.text)  \(p.model)  S/N \(p.serial)  \(formatBytes(p.capacityBytes))")
     }
 }
 
@@ -153,9 +153,9 @@ func cmdRebuild(device: String?, sourceBay: Int?, confirmed: Bool, anyProtocol: 
     let present = disks.presentPorts
     let src = present.first { $0.index == source }!, dst = present.first { $0.index == 1 - source }!
 
-    print("Array:   \(caps.raidSetName.isEmpty ? "(no name)" : caps.raidSetName), Protected (RAID 1), \(volumeStatusText(raid.volume(0).status))")
-    print("Keep:    Bay \(bay)  \(src.model)  S/N \(src.serial)  \(diskStatusText(src.status))")
-    print("Erase:   Bay \(2 - source)  \(dst.model)  S/N \(dst.serial)  \(diskStatusText(dst.status))")
+    print("Array:   \(caps.raidSetName.isEmpty ? "(no name)" : caps.raidSetName), Protected (RAID 1), \(raid.volume(0).state.text)")
+    print("Keep:    Bay \(bay)  \(src.model)  S/N \(src.serial)  \(src.state.text)")
+    print("Erase:   Bay \(2 - source)  \(dst.model)  S/N \(dst.serial)  \(dst.state.text)")
     print("\nEverything on the drive in Bay \(2 - source) is overwritten with a copy of Bay \(bay).")
     print("The volume is unmounted first; the G-RAID may reconnect. The copy then runs by itself.")
     if !confirmed {
@@ -211,9 +211,9 @@ func cmdWatchRAM(device: String?, interval: Double, count: Int?, dumpPorts: Bool
         do {
             let (_, raid, disks) = try fetchAll(dev)
             let ram = try readRAM(dev: dev, addresses: addresses)
-            var fields: [(String, String)] = [("volume", volumeStatusText(raid.volume(0).status))]
+            var fields: [(String, String)] = [("volume", raid.volume(0).state.text)]
             for p in disks.validPorts.prefix(2) {
-                fields.append(("bay\(p.index + 1)", "\(diskStatusText(p.status))/order \(String(format: "%02x", p.order))"))
+                fields.append(("bay\(p.index + 1)", "\(p.state.text)/order \(String(format: "%02x", p.order))"))
             }
             for f in raid1WatchFields { fields.append((f.name, ramFieldText(f, ram))) }
             print("\(now) " + fields.map { "\($0.0)=\($0.1)" }.joined(separator: "  "))
