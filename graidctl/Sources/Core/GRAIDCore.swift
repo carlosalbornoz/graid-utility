@@ -34,9 +34,63 @@ func ackText(_ s: UInt8) -> String {
     }
 }
 
-/// Mirrors GetAckStatus: anything outside the known set becomes 0xF4.
-func normalizeAck(_ s: UInt8) -> UInt8 {
-    [0x00, 0x10, 0x20, 0xC0, 0xD0, 0xE0, 0xF0, 0xFF].contains(s) ? s : 0xF4
+/// Parsed controller acknowledgement status (GetAckStatus).
+/// Anything outside the controller's known ack set parses as `.invalid` (0xF4);
+/// `.timeout` (0xF2) is produced only by the host when no matching ack arrives.
+enum Ack: Equatable, CustomStringConvertible {
+    case done              // 0x00: Command Success (no reply payload)
+    case complete          // 0x20: Command complete without error
+    case inProcess         // 0x10: Command in process
+    case refused(UInt8)    // 0xC0, 0xD0, 0xE0, 0xF0, 0xFF
+    case timeout           // 0xF2: host timed out waiting for ack
+    case invalid           // 0xF4: byte outside the known ack set
+
+    init(raw: UInt8) {
+        switch raw {
+        case 0x00: self = .done
+        case 0x10: self = .inProcess
+        case 0x20: self = .complete
+        case 0xC0, 0xD0, 0xE0, 0xF0, 0xFF: self = .refused(raw)
+        default: self = .invalid
+        }
+    }
+
+    var rawStatus: UInt8 {
+        switch self {
+        case .done: return 0x00
+        case .inProcess: return 0x10
+        case .complete: return 0x20
+        case .refused(let code): return code
+        case .timeout: return 0xF2
+        case .invalid: return 0xF4
+        }
+    }
+
+    var text: String { ackText(rawStatus) }
+    var description: String { "\(hex(rawStatus)) \(text)" }
+
+    /// Commands with a reply payload require `.complete` (0x20); commands with none also accept `.done` (0x00).
+    func isSuccess(replyLength: Int) -> Bool {
+        switch self {
+        case .complete: return true
+        case .done: return replyLength == 0
+        case .inProcess, .refused, .timeout, .invalid: return false
+        }
+    }
+}
+
+/// Outcome of one `Device.execute` call. Only `Device.execute` constructs it, so `ok` always
+/// reflects `ack.isSuccess(replyLength:)` for the command that was sent.
+struct CommandResult: Equatable {
+    let ack: Ack
+    let reply: [UInt8]
+    let ok: Bool
+
+    fileprivate init(ack: Ack, reply: [UInt8], ok: Bool) {
+        self.ack = ack
+        self.reply = reply
+        self.ok = ok
+    }
 }
 
 func modeText(_ m: UInt8) -> String {
@@ -127,11 +181,20 @@ func crc32(_ bytes: [UInt8]) -> UInt32 {
 // MARK: - Packet encoding
 
 struct Command {
-    var control: [UInt8]      // flags, class, cascade, port
-    var command: [UInt8]      // opcode, 0xCF, p1, p2
-    var data: [UInt8]? = nil  // 128 bytes for long packets
-    var replyLength = 0
-    var timeout: TimeInterval = 3
+    let control: [UInt8]      // flags, class, cascade, port
+    let command: [UInt8]      // opcode, 0xCF, p1, p2
+    let data: [UInt8]?        // 128 bytes for long packets
+    let replyLength: Int
+    let timeout: TimeInterval
+
+    private init(control: [UInt8], command: [UInt8], data: [UInt8]? = nil,
+                 replyLength: Int = 0, timeout: TimeInterval = 3) {
+        self.control = control
+        self.command = command
+        self.data = data
+        self.replyLength = replyLength
+        self.timeout = timeout
+    }
 
     static let identify = Command(control: [0x00, 0x04, 0xEF, 0xFF], command: [0x10, 0xCF, 0xDF, 0xEF], timeout: 1.5)
     static let capabilities = Command(control: [0x00, 0x04, 0x00, 0x00], command: [0x11, 0xCF, 0xDF, 0xEF], replyLength: 0x48)
@@ -300,24 +363,25 @@ final class Device {
     /// Bytes 0x40-0x4F of the result sector echo the packet that produced it (header, control,
     /// command), confirmed on hardware. A sector echoing a different command is ignored.
     /// An all-zero echo is accepted in case some firmware doesn't fill it in.
-    func readAck(timeout: TimeInterval, echo: [UInt8], baseline: [UInt8]?, unchangedGrace: TimeInterval) throws -> (status: UInt8, sector: [UInt8]) {
+    func readAck(timeout: TimeInterval, echo: [UInt8], baseline: [UInt8]?, unchangedGrace: TimeInterval) throws -> (ack: Ack, sector: [UInt8]) {
         let start = Date()
         let deadline = start.addingTimeInterval(timeout)
-        var sawSignature = false
+        var lastMatching: [UInt8]?
         repeat {
             try readSector(ackLBA)
             let s = sector
             let echoed = Array(s[0x40..<0x50])
             if hasSignature(s) && (echoed == echo || echoed.allSatisfy { $0 == 0 }) {
-                sawSignature = true
+                lastMatching = s
                 if s != baseline || Date().timeIntervalSince(start) >= unchangedGrace {
-                    return (normalizeAck(s[0x30]), s)
+                    return (Ack(raw: s[0x30]), s)
                 }
             }
             usleep(2000)
         } while Date() < deadline
         // Matching sector present but unchanged for the whole timeout: accept it as the reply.
-        return sawSignature ? (normalizeAck(sector[0x30]), sector) : (0xF2, sector)
+        if let s = lastMatching { return (Ack(raw: s[0x30]), s) }
+        return (.timeout, sector)
     }
 
     /// Last ack sector per opcode, for diagnostics.
@@ -331,16 +395,16 @@ final class Device {
     var ackTimeout: TimeInterval?
 
     /// Send a command and wait for a final ack. Retries up to 3 times like the original
-    /// app, but stops early on a timeout (0xF2), as the app does.
+    /// app, but stops early on a timeout, as the app does.
     /// One command at a time per process: interleaved packets from two threads would corrupt
     /// each other (the controller decodes one read sequence).
     static let ioLock = NSLock()
 
-    func execute(_ cmd: Command) throws -> (status: UInt8, reply: [UInt8]) {
+    func execute(_ cmd: Command) throws -> CommandResult {
         Device.ioLock.lock()
         defer { Device.ioLock.unlock() }
         let echo = Array(cmd.crcInput.prefix(16))
-        var last: UInt8 = 0xFF
+        var last: Ack = .refused(0xFF)
         let grace: TimeInterval = cmd.replyLength > 0 ? 1.0 : 0.3
         let limit = ackTimeout ?? cmd.timeout
         for _ in 0..<3 {
@@ -352,23 +416,23 @@ final class Device {
             let baseline = sector
             try send(cmd)
             sentOpcode = cmd.command[0]
-            var (st, sec) = try readAck(timeout: limit, echo: echo, baseline: baseline, unchangedGrace: grace)
+            var (ack, sec) = try readAck(timeout: limit, echo: echo, baseline: baseline, unchangedGrace: grace)
             // "In process": keep reading the ack sector until it settles.
             let settle = Date().addingTimeInterval(limit)
-            while st == 0x10 && Date() < settle {
+            while ack == .inProcess && Date() < settle {
                 usleep(50_000)
-                (st, sec) = try readAck(timeout: limit, echo: echo, baseline: sec, unchangedGrace: 0)
+                (ack, sec) = try readAck(timeout: limit, echo: echo, baseline: sec, unchangedGrace: 0)
             }
             lastAcks[cmd.command[0]] = sec
-            if verbose { print("  <- status \(hex(st)) \(ackText(st))\(sec == baseline ? " (sector unchanged)" : "")") }
-            last = st
-            if st == 0x20 || (cmd.replyLength == 0 && st == 0x00) {
+            if verbose { print("  <- status \(ack)\(sec == baseline ? " (sector unchanged)" : "")") }
+            last = ack
+            if ack.isSuccess(replyLength: cmd.replyLength) {
                 let reply = cmd.replyLength > 0 ? Array(sec[0x50..<(0x50 + cmd.replyLength)]) : []
-                return (st, reply)
+                return CommandResult(ack: ack, reply: reply, ok: true)
             }
-            if st == 0xF2 { break }
+            if ack == .timeout { break }
         }
-        return (last, [])
+        return CommandResult(ack: last, reply: [], ok: false)
     }
 }
 
@@ -514,21 +578,21 @@ func discover(anyProtocol: Bool, verbose: Bool) -> [Found] {
     for c in candidateDisks(anyProtocol: anyProtocol) {
         guard let dev = try? Device(path: c.rawPath) else { continue }
         dev.verbose = verbose
-        guard let (st, _) = try? dev.execute(.identify), st == 0x00 || st == 0x20 else { continue }
-        let caps = (try? dev.execute(.capabilities)).flatMap { $0.status == 0x20 ? Capabilities(raw: $0.reply) : nil }
+        guard let id = try? dev.execute(.identify), id.ok else { continue }
+        let caps = (try? dev.execute(.capabilities)).flatMap { $0.ok ? Capabilities(raw: $0.reply) : nil }
         found.append(Found(candidate: c, caps: caps))
     }
     return found
 }
 
 func fetchAll(_ dev: Device) throws -> (Capabilities, RaidStatus, DiskStatus) {
-    let (s1, r1) = try dev.execute(.capabilities)
-    guard s1 == 0x20 else { throw ToolError("GetCapabilities failed: \(hex(s1)) \(ackText(s1))") }
-    let (s2, r2) = try dev.execute(.raidStatus)
-    guard s2 == 0x20 else { throw ToolError("GetRAIDStatus failed: \(hex(s2)) \(ackText(s2))") }
-    let (s3, r3) = try dev.execute(.diskStatus)
-    guard s3 == 0x20 else { throw ToolError("GetDiskStatus failed: \(hex(s3)) \(ackText(s3))") }
-    return (Capabilities(raw: r1), RaidStatus(raw: r2), DiskStatus(raw: r3))
+    let r1 = try dev.execute(.capabilities)
+    guard r1.ok else { throw ToolError("GetCapabilities failed: \(r1.ack)") }
+    let r2 = try dev.execute(.raidStatus)
+    guard r2.ok else { throw ToolError("GetRAIDStatus failed: \(r2.ack)") }
+    let r3 = try dev.execute(.diskStatus)
+    guard r3.ok else { throw ToolError("GetDiskStatus failed: \(r3.ack)") }
+    return (Capabilities(raw: r1.reply), RaidStatus(raw: r2.reply), DiskStatus(raw: r3.reply))
 }
 
 // MARK: - Mode change (shared by CLI and app)
@@ -817,9 +881,9 @@ func readRAM(dev: Device, addresses: [UInt16]) throws -> [UInt16: UInt8] {
     }
     var out: [UInt16: UInt8] = [:]
     for a in addresses {
-        let (st, reply) = try dev.execute(.getRegister(address: a))
-        guard st == 0x20 || st == 0x00, let b = reply.first else {
-            throw ToolError(String(format: "GetRegister 0x%04X failed: %@ %@", a, hex(st), ackText(st)))
+        let res = try dev.execute(.getRegister(address: a))
+        guard res.ok, let b = res.reply.first else {
+            throw ToolError(String(format: "GetRegister 0x%04X failed: %@", a, "\(res.ack)"))
         }
         out[a] = b
     }
@@ -966,7 +1030,7 @@ func wakeDisks(primary: Device, otherPaths: [String]) -> [String] {
     func wake(_ dev: Device) -> Bool {
         // One retry: a drive that was asleep may miss the first reply while it spins up.
         for attempt in 0..<2 {
-            if let (st, _) = try? dev.execute(.identify), st == 0x00 || st == 0x20 { return true }
+            if let res = try? dev.execute(.identify), res.ok { return true }
             if attempt == 0 { Thread.sleep(forTimeInterval: 2) }
         }
         return false
@@ -984,7 +1048,7 @@ func performModeChange(dev: Device, bsdNames: [String], payload: [UInt8]) throws
     let awake = wakeDisks(primary: dev, otherPaths: bsdNames.map { "/dev/r\($0)" })
     guard awake.contains(dev.path) else { throw ToolError("The G-RAID didn't respond after waking its disks. Nothing was changed; try again in a minute.") }
     for d in Set(bsdNames).sorted() { try unmountDisk(d) }
-    let outcome: (status: UInt8, reply: [UInt8])
+    let outcome: CommandResult
     do {
         outcome = try dev.execute(.modeChange(payload: payload))
     } catch {
@@ -996,11 +1060,9 @@ func performModeChange(dev: Device, bsdNames: [String], payload: [UInt8]) throws
         guard dev.sentOpcode == 0xB0, (error as? SectorReadError)?.diskGone == true else { throw error }
         return .accepted
     }
-    switch outcome.status {
-    case 0x00, 0x20: return .accepted
-    case 0xF2: return .noAck
-    default: throw ToolError("Mode change failed: \(hex(outcome.status)) \(ackText(outcome.status))")
-    }
+    if outcome.ok { return .accepted }
+    if outcome.ack == .timeout { return .noAck }
+    throw ToolError("Mode change failed: \(outcome.ack)")
 }
 
 // MARK: - Firmware dump (read-only)
@@ -1019,14 +1081,14 @@ func readFlash(dev: Device, size: UInt32, progress: ((UInt32) -> Void)? = nil) t
     var addr: UInt32 = 0
     while addr < size {
         var block: [UInt8]?
-        var lastStatus: UInt8 = 0
+        var lastAck: Ack = .invalid
         for _ in 0..<3 {
-            let (st, reply) = try dev.execute(.readFlash(address: addr))
-            lastStatus = st
-            if st == 0x20, reply.count == 128 { block = reply; break }
+            let res = try dev.execute(.readFlash(address: addr))
+            lastAck = res.ack
+            if res.ok, res.reply.count == 128 { block = res.reply; break }
         }
         guard let b = block else {
-            throw ToolError("Flash read failed at \(String(format: "0x%05X", addr)): \(hex(lastStatus)) \(ackText(lastStatus))")
+            throw ToolError("Flash read failed at \(String(format: "0x%05X", addr)): \(lastAck)")
         }
         out += b
         addr += 128

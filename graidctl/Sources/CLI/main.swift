@@ -27,9 +27,9 @@ func pickDevice(_ explicit: String?, anyProtocol: Bool, verbose: Bool) throws ->
         let path = devicePath(e)
         let dev = try Device(path: path)
         dev.verbose = verbose
-        let (st, _) = try dev.execute(.identify)
-        if st != 0x00 && st != 0x20 {
-            throw ToolError("\(path) did not answer as a G-RAID controller (\(hex(st)) \(ackText(st)))")
+        let id = try dev.execute(.identify)
+        if !id.ok {
+            throw ToolError("\(path) did not answer as a G-RAID controller (\(id.ack))")
         }
         return (dev, nil)
     }

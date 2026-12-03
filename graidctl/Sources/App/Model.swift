@@ -595,15 +595,15 @@ final class AppModel: ObservableObject {
         for c in candidateDisks() where !ejected.contains(c.bsdName) {
             guard access(c.rawPath, R_OK) == 0 else { locked.append(c.bsdName); continue }
             let dev: Device
-            let st: UInt8
+            let id: CommandResult
             do {
                 dev = try Device(path: c.rawPath)
-                st = try dev.execute(.identify).0
+                id = try dev.execute(.identify)
             } catch {
                 if (error as? DeviceOpenError)?.needsFullDiskAccess == true { blocked.append(c.bsdName) }
                 continue
             }
-            guard st == 0x00 || st == 0x20 else { continue }
+            guard id.ok else { continue }
             // One more try before giving up on this pass: a single failed read is usually a
             // controller that was busy for a moment.
             var status = try? fetchAll(dev)
@@ -884,8 +884,8 @@ final class AppModel: ObservableObject {
             var waitPlan: PendingVolumePlan?
             do {
                 let dev = try Device(path: unit.path)
-                let (st, _) = try dev.execute(.identify)
-                guard st == 0x00 || st == 0x20 else { throw ToolError("The G-RAID did not respond (\(ackText(st))).") }
+                let id = try dev.execute(.identify)
+                guard id.ok else { throw ToolError("The G-RAID did not respond (\(id.ack.text)).") }
                 let (caps, _, disks) = try fetchAll(dev)
                 if let problem = controllerProblem(caps: caps, expectedID: unit.id) { throw ToolError(problem) }
                 if let problem = modeChangeProblem(mode: mode, name: name, disks: disks) { throw ToolError(problem) }

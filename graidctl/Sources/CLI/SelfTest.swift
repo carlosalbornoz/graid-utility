@@ -36,7 +36,11 @@ func selfTest() -> Bool {
     check("firmware string", c.firmware == "160524000102")
     check("mode decode", modeText(c.currentMode) == "Protected - RAID 1")
     check("set name decode", c.raidSetName == "G-RAID")
-    check("ack status normalization", normalizeAck(0x33) == 0xF4 && normalizeAck(0x20) == 0x20)
+    check("ack parsing",
+          Ack(raw: 0x00) == .done && Ack(raw: 0x20) == .complete && Ack(raw: 0x10) == .inProcess
+          && Ack(raw: 0xE0) == .refused(0xE0) && Ack(raw: 0x33) == .invalid && Ack(raw: 0xF2) == .invalid
+          && Ack.done.isSuccess(replyLength: 0) && !Ack.done.isSuccess(replyLength: 1)
+          && Ack.complete.isSuccess(replyLength: 0) && Ack.complete.isSuccess(replyLength: 1))
 
     var port = [UInt8](repeating: 0, count: 76)
     port.replaceSubrange(4..<12, with: Array("GHTS0100".utf8)) // "HGST1000" byte-swapped per word
@@ -66,7 +70,7 @@ func selfTest() -> Bool {
     let sim = ControllerSimulator()
     sim.staleReads = 3   // the first reads after each command return the previous reply
     let sdev = Device(simulator: sim)
-    let idOK = (try? sdev.execute(.identify))?.status == 0x00
+    let idOK = (try? sdev.execute(.identify)).map { $0.ok && $0.ack == .done } == true
     check("simulator: identify", idOK)
     if let (c3, r3, d3) = try? fetchAll(sdev) {
         check("simulator: stale replies rejected, firmware from captured caps", c3.firmware == "140827300211")
@@ -457,19 +461,19 @@ func selfTest() -> Bool {
         let fdev = Device(simulator: fsim)
         fsim.forcedStatuses = [0xE0]
         let retried = try? fdev.execute(.capabilities)
-        check("device: a CRC error is retried and the retry succeeds", retried?.status == 0x20 && retried?.reply.count == 0x48 && fsim.forcedStatuses.isEmpty)
+        check("device: a CRC error is retried and the retry succeeds", retried?.ok == true && retried?.ack == .complete && retried?.reply.count == 0x48 && fsim.forcedStatuses.isEmpty)
         fsim.forcedStatuses = [0xE0, 0xE0, 0xE0, 0xE0]
         let gaveUp = try? fdev.execute(.raidStatus)
-        check("device: three failures in a row give up with the status and no reply", gaveUp?.status == 0xE0 && gaveUp?.reply.isEmpty == true && fsim.forcedStatuses.count == 1)
+        check("device: three failures in a row give up with the status and no reply", gaveUp?.ok == false && gaveUp?.ack == .refused(0xE0) && gaveUp?.reply.isEmpty == true && fsim.forcedStatuses.count == 1)
         fsim.forcedStatuses = [0x33, 0x33, 0x33]
         let unknown = try? fdev.execute(.capabilities)
-        check("device: a status outside the known set reads as Invalid Status", unknown?.status == 0xF4)
+        check("device: a status outside the known set reads as Invalid Status", unknown?.ok == false && unknown?.ack == .invalid)
         fsim.forcedStatuses = [0xFF, 0xFF, 0xFF]
         check("device: fetchAll throws when a read keeps failing", (try? fetchAll(fdev)) == nil)
         fsim.forcedStatuses = []
         fsim.busyReads = 3
         let settled = try? fdev.execute(.diskStatus)
-        check("device: waits through 'in process' for the final reply", settled?.status == 0x20 && settled?.reply == fsim.disks)
+        check("device: waits through 'in process' for the final reply", settled?.ok == true && settled?.ack == .complete && settled?.reply == fsim.disks)
         fsim.busyReads = 0
         // The result sector still holds the disk status reply; a controller that stops answering
         // must time out once (no retries), not pass that old reply off as this command's.
@@ -477,10 +481,10 @@ func selfTest() -> Bool {
         let t0 = Date()
         let timedOut = try? fdev.execute(.identify)
         let waited = Date().timeIntervalSince(t0)
-        check("device: no answer is a timeout, tried once", timedOut?.status == 0xF2 && waited >= 1.4 && waited < 3)
+        check("device: no answer is a timeout, tried once", timedOut?.ok == false && timedOut?.ack == .timeout && waited >= 1.4 && waited < 3)
         check("device: discovery ignores a controller that doesn't answer", (try? fetchAll(fdev)) == nil)
         fsim.silent = false
-        check("device: answers again afterwards", (try? fdev.execute(.identify))?.status == 0x00)
+        check("device: answers again afterwards", (try? fdev.execute(.identify)).map { $0.ok && $0.ack == .done } == true)
         let missing: Bool = { do { _ = try Device(path: "/nonexistent/graid-selftest"); return false } catch { return "\(error)".contains("cannot open") } }()
         check("device: a path that can't be opened is an error, not a crash", missing)
     }
