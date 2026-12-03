@@ -144,7 +144,7 @@ extension AppModel {
         message = Notice(
             .info,
             "Switched to \(plan.mode.label)",
-            "Automatic volume setup was cancelled. macOS may show an “initialize” prompt — choosing Ignore keeps the disk blank. Create a volume on it in Disk Utility."
+            "Automatic volume setup was stopped; any volume already created stays. For any disk left blank, macOS may show an “initialize” prompt — Ignore keeps it blank, and you can create a volume in Disk Utility."
         )
         scheduleRefresh()
     }
