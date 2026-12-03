@@ -1,5 +1,14 @@
 # State machine audit and fix plan (2026-12-04)
 
+## Status (2026-12-04)
+
+All four phases are done on `state-machine-fixes`:
+
+- **Phase A** (destructive commands converge instead of repeating): done (`f5b9aa2..e2fc5c4`). **Hardware check needed before the next release:** repeat one mode change on real hardware, by the user, after a backup.
+- **Phase B** (one activity state in the app): done (`92fda3a..9a519da`).
+- **Phase C** (one status table): done (`bdb0a33..19163de`).
+- **Phase D** (small fixes): done (`0260861..bcc9808`).
+
 Goal: find every state machine in G-RAID Utility and graidctl, list the bugs each one allows, and fix them so illegal states can't be represented.
 
 This audit covers v2.4.0 (`81b57fe`). Three readers split the code: Core and CLI, the app screens, and `AppModel`. Findings marked **verified** were reproduced with a simulator probe or a script. Findings marked **inferred** come from reading the code. CODE-AUDIT.md lists the earlier findings, and none of them are repeated here.
