@@ -387,10 +387,63 @@ func selfTest() -> Bool {
     check("readRAM: watch list is RAM only", raid1WatchFields.allSatisfy { $0.addresses.allSatisfy { $0 < ramLimit } })
 
     // --- Rebuild position (live bytes from 2026-11-08) ---
-    let pos = decodeRebuildPosition([0x02, 0x8f, 0xcb, 0x00, 0, 0, 0, 0, 0xd1, 0xbf, 0x00, 0x00, 0, 0, 0, 0x01])
+    let liveRebuildBytes: [UInt8] = [0x02, 0x8f, 0xcb, 0x00, 0, 0, 0, 0, 0xd1, 0xbf, 0x00, 0x00, 0, 0, 0, 0x01]
+    let pos = decodeRebuildPosition(liveRebuildBytes)
     check("rebuild position: live bytes decode", pos?.position == 42_978_048 && pos?.end == 7_813_922_816)
     check("rebuild position: fraction", abs((pos?.fraction ?? 0) - 0.0055) < 0.0001)
     check("rebuild position: garbage rejected", decodeRebuildPosition([UInt8](repeating: 0xFF, count: 8) + [0, 0, 0, 1, 0, 0, 0, 0]) == nil)
+    do {
+        // Simulator test: readRebuildPosition reads twice (32 GetRegister calls) and accepts agreement.
+        let posSim = ControllerSimulator()
+        for (i, addr) in rebuildPositionAddresses.enumerated() { posSim.xdata[Int(addr)] = liveRebuildBytes[i] }
+        let posDev = Device(simulator: posSim)
+        let tb2Caps = Capabilities(raw: posSim.caps)
+        let readPos = readRebuildPosition(dev: posDev, caps: tb2Caps)
+        check("rebuild position: simulator reads twice and accepts agreeing value",
+              readPos == RebuildPosition(position: 42_978_048, end: 7_813_922_816)
+              && posSim.executedOpcodes.filter { $0 == 0x50 }.count == 32)
+        // Transport failure stops without retrying more passes.
+        posSim.faults[0x50] = [.refuse(0xE0), .refuse(0xE0), .refuse(0xE0)]
+        let beforeErr = posSim.receivedOpcodes.filter { $0 == 0x50 }.count
+        let errPos = readRebuildPosition(dev: posDev, caps: tb2Caps)
+        check("rebuild position: transport error aborts immediately",
+              errPos == nil && posSim.receivedOpcodes.filter { $0 == 0x50 }.count == beforeErr + 3)
+        // Non-TB2 firmware skips RAM reads.
+        var nonTB2 = posSim.caps; nonTB2.replaceSubrange(8..<10, with: [0x16, 0x05])
+        let beforeSkip = posSim.receivedOpcodes.filter { $0 == 0x50 }.count
+        check("rebuild position: non-TB2 firmware returns nil without reading RAM",
+              readRebuildPosition(dev: posDev, caps: Capabilities(raw: nonTB2)) == nil
+              && posSim.receivedOpcodes.filter { $0 == 0x50 }.count == beforeSkip)
+
+        // Pure-function agreement tests (L3: torn carry jump rejected, bounded retries).
+        let end: UInt64 = 7_813_922_816
+        let torn = RebuildPosition(position: 0, end: end)
+        let good = RebuildPosition(position: 0x0100_0000, end: end)
+        func runSeq(_ values: [RebuildPosition?], maxRetries: Int = 4) -> (RebuildPosition?, Int) {
+            var i = 0
+            let res = readConsistentRebuildPosition(maxRetries: maxRetries) {
+                defer { i += 1 }
+                return i < values.count ? values[i] : nil
+            }
+            return (res, i)
+        }
+        let eq = runSeq([good, good, torn])
+        check("rebuild position: two agreeing reads return immediately", eq.0 == good && eq.1 == 2)
+        let afterTorn = runSeq([torn, good, good])
+        check("rebuild position: torn carry jump rejected, next agreeing pair accepted", afterTorn.0 == good && afterTorn.1 == 3)
+        let afterNil = runSeq([nil, good, good])
+        check("rebuild position: invalid read followed by agreeing pair accepted", afterNil.0 == good && afterNil.1 == 3)
+        let moving = runSeq((1...6).map { RebuildPosition(position: UInt64($0 * 1000), end: end) }, maxRetries: 4)
+        check("rebuild position: always-changing reads return nil after bounded retries", moving.0 == nil && moving.1 == 5)
+        let nils = runSeq([nil, nil, nil, nil, nil], maxRetries: 4)
+        check("rebuild position: consecutive nil reads never count as agreement", nils.0 == nil && nils.1 == 5)
+        var throwCount = 0
+        let threw = readConsistentRebuildPosition(maxRetries: 4) {
+            throwCount += 1
+            throw ToolError("io")
+        }
+        check("rebuild position: throwing read stops on first failure", threw == nil && throwCount == 1)
+    }
     let t0 = Date(timeIntervalSince1970: 0)
     let left = rebuildTimeLeft(first: (t0, 0), now: (t0.addingTimeInterval(600), 600 * 270_000), end: 7_813_922_816)
     check("rebuild time left: ~7.9 h at 138 MB/s", left.map { abs($0 / 3600 - 7.87) < 0.05 } ?? false)

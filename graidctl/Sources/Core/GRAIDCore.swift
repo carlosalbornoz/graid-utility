@@ -1295,12 +1295,32 @@ func decodeRebuildPosition(_ b: [UInt8]) -> RebuildPosition? {
     return RebuildPosition(position: position, end: end)
 }
 
-/// Read the rebuild position, or nil when this firmware's layout isn't known or the bytes don't
-/// make sense. Read-only (GetRegister, RAM only).
+/// Accept a rebuild position only when two consecutive reads agree, preventing torn
+/// multi-byte reads across the 16 separate GetRegister calls. Retries at most `maxRetries`
+/// times after the initial read, and stops immediately if `read` throws.
+func readConsistentRebuildPosition(maxRetries: Int = 4, read: () throws -> RebuildPosition?) -> RebuildPosition? {
+    guard maxRetries >= 1 else { return nil }
+    do {
+        var previous = try read()
+        for _ in 0..<maxRetries {
+            let current = try read()
+            if let current, current == previous { return current }
+            previous = current
+        }
+        return nil
+    } catch {
+        return nil
+    }
+}
+
+/// Read the rebuild position, or nil when this firmware's layout isn't known, the bytes don't
+/// make sense, or consecutive reads don't agree. Read-only (GetRegister, RAM only).
 func readRebuildPosition(dev: Device, caps: Capabilities) -> RebuildPosition? {
-    guard DeviceModel.identify(caps) == .graidTB2,
-          let ram = try? readRAM(dev: dev, addresses: rebuildPositionAddresses) else { return nil }
-    return decodeRebuildPosition(rebuildPositionAddresses.map { ram[$0] ?? 0 })
+    guard DeviceModel.identify(caps) == .graidTB2 else { return nil }
+    return readConsistentRebuildPosition {
+        let ram = try readRAM(dev: dev, addresses: rebuildPositionAddresses)
+        return decodeRebuildPosition(rebuildPositionAddresses.map { ram[$0] ?? 0 })
+    }
 }
 
 /// Time left from two readings of the position, or nil until the copy has visibly moved.

@@ -648,11 +648,20 @@ final class AppModel: ObservableObject {
                 // A G-RAID that missed one read while its disk is still attached stays on screen
                 // with its last status, instead of vanishing (and closing its sheets) for a moment.
                 let glitched = self.record(scan: result)
-                let shown = result.units + self.units.filter { glitched.contains($0.id) }
+                // Keep the last good rebuild position if this scan's reads disagreed while still rebuilding.
+                let previousRebuild = Dictionary(uniqueKeysWithValues: self.units.compactMap { u in u.rebuild.map { (u.id, $0) } })
+                let freshUnits = result.units.map { u -> Unit in
+                    guard u.rebuild == nil, u.status.mode == 2, u.status.volume.isRebuilding,
+                          let lastGood = previousRebuild[u.id] else { return u }
+                    var copy = u
+                    copy.rebuild = lastGood
+                    return copy
+                }
+                let shown = freshUnits + self.units.filter { glitched.contains($0.id) }
                 self.units = shown
-                self.rememberDrives(result.units)
-                self.trackRebuilds(result.units)
-                self.trackActiveMember(result.units)
+                self.rememberDrives(freshUnits)
+                self.trackRebuilds(freshUnits)
+                self.trackActiveMember(freshUnits)
                 self.lockedDisks = result.locked
                 self.usbGRAIDs = result.usb
                 if self.selectedID == nil || !shown.contains(where: { $0.id == self.selectedID }) {
