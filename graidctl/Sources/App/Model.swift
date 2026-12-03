@@ -290,10 +290,28 @@ final class AppModel: ObservableObject {
     }
     /// When a G-RAID was first seen locked (for the unlock service's grace period).
     @Published var lockedSince: Date?
-    /// True while the unlock service is expected to unlock a just-connected G-RAID.
+    /// Cached result of `UnlockService.status()`, always refreshed off the main thread.
+    @Published private(set) var unlockServiceState: UnlockService.State = .notInstalled
+    private var unlockServiceCheckedAt = Date.distantPast
+    private var checkingUnlockService = false
+    /// True while the unlock service is running and expected to unlock a just-connected G-RAID.
     var waitingForUnlockService: Bool {
-        guard phase == .needsAccess, UnlockService.isInstalled, let since = lockedSince else { return false }
+        guard phase == .needsAccess, unlockServiceState.isRunning, let since = lockedSince else { return false }
         return Date().timeIntervalSince(since) < 15
+    }
+
+    func refreshUnlockServiceStatus(force: Bool = false) {
+        guard !checkingUnlockService else { return }
+        guard force || Date().timeIntervalSince(unlockServiceCheckedAt) >= 3 else { return }
+        checkingUnlockService = true
+        Task.detached(priority: .utility) {
+            let state = UnlockService.status()
+            await MainActor.run {
+                self.checkingUnlockService = false
+                self.unlockServiceCheckedAt = Date()
+                if self.unlockServiceState != state { self.unlockServiceState = state }
+            }
+        }
     }
     /// Worst health across connected units, for the menu bar icon (nil when none).
     @Published var menuHealth: Unit.Health?
@@ -345,6 +363,7 @@ final class AppModel: ObservableObject {
         recentEvents = eventLog.load()
         watcher = DiskWatcher(onChange: { [weak self] in Task { @MainActor in self?.scheduleRefresh() } },
                               onEject: { [weak self] bsd in Task { @MainActor in self?.noteExternalEject(bsd) } })
+        refreshUnlockServiceStatus(force: true)
         refresh()
         rescheduleTimer()
     }
@@ -610,11 +629,17 @@ final class AppModel: ObservableObject {
         let skip = ejectedDisks
         let firstReadAfterAccess = (activity == .waking)
         let firstReadAfterMount = (activity == .mounting(.awaitingFirstRead))
+        let shouldCheckUnlock = lockedSince == nil || Date().timeIntervalSince(unlockServiceCheckedAt) >= 3
         Task.detached(priority: .userInitiated) {
             let result = Self.scan(skipping: skip)
             let counters = ioCounters(bsdNames: result.units.flatMap(\.bsdNames))
+            let unlockState = (!result.locked.isEmpty && shouldCheckUnlock) ? UnlockService.status() : nil
             await MainActor.run {
                 self.scanning = false
+                if let unlockState {
+                    self.unlockServiceCheckedAt = Date()
+                    if self.unlockServiceState != unlockState { self.unlockServiceState = unlockState }
+                }
                 if firstReadAfterAccess, case .waking = self.activity { self.end() }
                 if firstReadAfterMount, case .mounting(.awaitingFirstRead) = self.activity { self.end() }
                 self.countersAfterCheck = result.units.isEmpty ? nil : counters

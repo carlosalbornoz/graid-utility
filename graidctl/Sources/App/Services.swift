@@ -102,6 +102,11 @@ enum UnlockService {
         case outdated
         case running(lastCheck: Date?)
         case stopped
+
+        var isRunning: Bool {
+            if case .running = self { return true }
+            return false
+        }
     }
 
     static var bundledHelper: URL? { Bundle.main.url(forAuxiliaryExecutable: "graidctl") }
@@ -110,7 +115,9 @@ enum UnlockService {
         FileManager.default.fileExists(atPath: helperPath) && FileManager.default.fileExists(atPath: plistPath)
     }
 
-    static func status() -> State {
+    /// Reads two code signatures and the status file: always call off the main thread.
+    nonisolated static func status() -> State {
+        dispatchPrecondition(condition: .notOnQueue(.main))
         guard isInstalled else { return .notInstalled }
         // Compare code hashes, not bytes: every build re-signs with a new timestamp.
         if let bundled = bundledHelper, let a = codeHash(bundled), let b = codeHash(URL(fileURLWithPath: helperPath)), a != b {

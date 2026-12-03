@@ -17,7 +17,7 @@ struct SettingsView: View {
     @Environment(\.openWindow) private var openWindow
 
     final class ServiceState: ObservableObject {
-        @Published var unlock: UnlockService.State = UnlockService.status()
+        @Published var unlock: UnlockService.State = .notInstalled
         @Published var busy = false
         @Published var error: String?
         @Published var loginNeedsApproval = LoginItem.needsApproval
@@ -176,6 +176,7 @@ struct SettingsView: View {
                 svc.busy = false
                 if let r = result, !r.isEmpty { svc.error = r }
                 svc.reload()
+                model.refreshUnlockServiceStatus(force: true)
                 model.refresh()
             }
         }
