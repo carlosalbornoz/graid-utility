@@ -231,10 +231,14 @@ struct MenuBarContent: View {
         Divider()
         Button("Open G-RAID Utility") { show("main") }
         Button("Event History…") { show("history") }
-        Button("Settings…") {
-            NSApp.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
-            NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+        if #available(macOS 14.0, *) {
+            MenuBarSettingsButton()
+        } else {
+            Button("Settings…") {
+                NSApp.setActivationPolicy(.regular)
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+            }
         }
         Divider()
         Button("Quit G-RAID Utility") { NSApp.terminate(nil) }
@@ -244,6 +248,19 @@ struct MenuBarContent: View {
         NSApp.setActivationPolicy(.regular)
         openWindow(id: id)
         NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+@available(macOS 14.0, *)
+private struct MenuBarSettingsButton: View {
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        Button("Settings…") {
+            NSApp.setActivationPolicy(.regular)
+            openSettings()
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 }
 
