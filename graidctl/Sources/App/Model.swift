@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import DiskArbitration
 import Foundation
 
@@ -148,6 +149,33 @@ final class AppModel: ObservableObject {
     // Lives for the process: its tasks capture self strongly on purpose.
     enum Phase: Equatable { case scanning, noDevice, needsAccess, needsFullDiskAccess, ready, startingUp, ejected }
 
+    enum Activity: Equatable {
+        enum MountStage: Equatable { case running, awaitingFirstRead }
+
+        case idle
+        case requestingAccess
+        case waking
+        case ejecting
+        case mounting(MountStage)
+        case partitionOp
+        case spinCheck
+        case changingMode
+        case waitingForReconnect(PendingVolumePlan)
+        case creatingVolume(PendingVolumePlan)
+        case rebuilding
+
+        /// Background scans pause during active operations, except `.waking` and
+        /// `.mounting(.awaitingFirstRead)`, which both finish on their first completed scan.
+        var pausesRefresh: Bool {
+            switch self {
+            case .idle, .waking, .mounting(.awaitingFirstRead): return false
+            case .requestingAccess, .ejecting, .mounting(.running), .partitionOp,
+                 .spinCheck, .changingMode, .waitingForReconnect, .creatingVolume, .rebuilding:
+                return true
+            }
+        }
+    }
+
     static let shared = AppModel()
 
     @Published var phase: Phase = .scanning
@@ -155,21 +183,15 @@ final class AppModel: ObservableObject {
     @Published var selectedID: String?
     @Published var lockedDisks: [String] = []   // external SATA disks we can't read yet
     @Published var message: Notice?
-    @Published var isWorking = false
-    /// Access was just granted and the first read is under way. Drives that were asleep take
-    /// about 14 s each to spin up (one after the other), so this can last ~30 s.
-    @Published var wakingDrives = false
+    @Published private(set) var activity: Activity = .idle
     @Published var lastUpdated: Date?
     /// Feedback for a refresh the user asked for (the toolbar button or ⌘R).
     enum UserRefresh { case idle, running, done }
     @Published private(set) var userRefresh: UserRefresh = .idle
     private var userRefreshStarted = Date.distantPast
     @Published var suggestDiskUtility = false
-    /// True after an accepted mode change while waiting to create the volume on reconnect.
-    @Published var waitingForReconnect = false
     /// Newly created volumes to reveal in Finder from the notice bar.
     @Published var revealVolumeURLs: [URL] = []
-    var pendingVolumePlan: PendingVolumePlan?
     var reconnectTask: Task<Void, Never>?
     /// G-RAIDs connected over USB: the controller can only be managed over Thunderbolt.
     @Published var usbGRAIDs: [Candidate] = []
@@ -182,20 +204,50 @@ final class AppModel: ObservableObject {
     @Published var ejectedDisks: Set<String> = []
     /// Volumes that were mounted before an eject, per unit, so one unit's eject can't wipe another's.
     private var ejectedVolumes: [String: [String]] = [:]
-    /// True while Mount Again is running (shown on its button).
-    @Published var mounting = false
-    /// Set when Mount Again succeeds; the first status read that starts after it ends `mounting`.
-    private var awaitingReadAfterMount = false
     /// The section shown on the right of the main window.
     @Published var tab: MainTab = .array
     /// Whether the Volumes tab lists system partitions (EFI and so on).
     @Published var showSystemPartitions = false
     /// The speed test currently shown, if any.
-    @Published var speedTest: SpeedTest?
+    @Published var speedTest: SpeedTest? {
+        didSet {
+            speedTestCancellable = speedTest?.$stage
+                .dropFirst()
+                .sink { [weak self] _ in self?.objectWillChange.send() }
+        }
+    }
+    private var speedTestCancellable: AnyCancellable?
+
+    var isSpeedTestRunning: Bool { speedTest?.running == true }
+    var isBusy: Bool { activity != .idle || isSpeedTestRunning }
+    var canStartOperation: Bool { !isBusy }
+    var isMounting: Bool {
+        if case .mounting = activity { return true }
+        return false
+    }
+    var isWaking: Bool { activity == .waking }
+    private var pausesRefresh: Bool { activity.pausesRefresh || isSpeedTestRunning }
+
+    func begin(_ next: Activity) -> Bool {
+        guard canStartOperation, next != .idle else { return false }
+        activity = next
+        return true
+    }
+
+    func advance(to next: Activity) {
+        activity = next
+    }
+
+    func end() {
+        activity = .idle
+    }
+
+    /// For tests/render_previews.sh: show an in-progress activity without running an operation.
+    func previewActivity(_ next: Activity) { activity = next }
 
     func startSpeedTest(_ unit: Unit, volume: MountedVolume? = nil) {
         // One at a time: a second test would share the first one's temporary file.
-        guard speedTest == nil, let v = volume ?? unit.writableVolumes.first else { return }
+        guard canStartOperation, speedTest == nil, let v = volume ?? unit.writableVolumes.first else { return }
         let test = SpeedTest(volume: v)
         let key = "lastSpeedTest." + unit.id
         test.onFinish = { w, r, size in
@@ -275,13 +327,11 @@ final class AppModel: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                if self.isWorking {
-                    if self.mounting { self.scheduleRefresh(after: 1) }
-                    return
-                }
+                if self.pausesRefresh { return }
                 // In the background keep polling even with nothing connected, to catch reconnects.
-                // .ejected skips the timer, so Mount Again would stay on "Mounting…" if its scan was missed.
-                guard self.phase == .ready || self.mounting || !self.windowVisible else { return }
+                // .ejected and .needsAccess skip the timer otherwise, so Mount Again or waking
+                // drives would stay up if their scan was missed.
+                guard self.phase == .ready || self.isMounting || self.isWaking || !self.windowVisible else { return }
                 if self.shouldSkipIdleCheck() { return }
                 self.refresh(quiet: true)
             }
@@ -399,7 +449,7 @@ final class AppModel: ObservableObject {
     /// Manual rebuild: copy `source` onto the other bay (FIRMWARE.md "Rebuild"). Unmounts first;
     /// the G-RAID resets and reconnects, then copies by itself.
     func rebuild(unit: Unit, source: Int) {
-        isWorking = true
+        guard begin(.rebuilding) else { return }
         message = nil
         let unitName = self.name(of: unit)
         Task.detached {
@@ -430,7 +480,7 @@ final class AppModel: ObservableObject {
             let reported = notice
             await MainActor.run {
                 self.message = reported
-                self.isWorking = false
+                self.end()
                 self.scheduleRefresh()
             }
         }
@@ -504,7 +554,7 @@ final class AppModel: ObservableObject {
     /// A refresh the user asked for: the button spins while it runs (at least half a second, so
     /// it registers), then shows a checkmark briefly.
     func refreshNow() {
-        guard !isWorking, userRefresh != .running else { return }
+        guard canStartOperation, userRefresh != .running else { return }
         userRefresh = .running
         userRefreshStarted = Date()
         refresh()
@@ -522,26 +572,21 @@ final class AppModel: ObservableObject {
     }
 
     func refresh(quiet: Bool = false) {
-        if isWorking {
-            // Mount Again stays on "Mounting…" until a scan finishes. Another operation holding
-            // the app skipped this pass; try again instead of leaving the label up.
-            if mounting { scheduleRefresh(after: 1) }
-            return
-        }
+        if pausesRefresh { return }
         // Coalesce: launch, the disk watcher and the timer can all ask at once.
         if scanning { rescanPending = true; return }
         scanning = true
         if !quiet && units.isEmpty { phase = .scanning }
         let skip = ejectedDisks
-        let firstReadAfterAccess = wakingDrives
-        let firstReadAfterMount = awaitingReadAfterMount
+        let firstReadAfterAccess = (activity == .waking)
+        let firstReadAfterMount = (activity == .mounting(.awaitingFirstRead))
         Task.detached(priority: .userInitiated) {
             let result = Self.scan(skipping: skip)
             let counters = ioCounters(bsdNames: result.units.flatMap(\.bsdNames))
             await MainActor.run {
                 self.scanning = false
-                if firstReadAfterAccess { self.wakingDrives = false }
-                if firstReadAfterMount { self.awaitingReadAfterMount = false; self.mounting = false }
+                if firstReadAfterAccess, case .waking = self.activity { self.end() }
+                if firstReadAfterMount, case .mounting(.awaitingFirstRead) = self.activity { self.end() }
                 self.countersAfterCheck = result.units.isEmpty ? nil : counters
                 self.idleSince = nil
                 defer { if self.rescanPending { self.rescanPending = false; self.refresh(quiet: true) } }
@@ -571,7 +616,7 @@ final class AppModel: ObservableObject {
                 if !shown.isEmpty { self.phase = .ready }
                 else if noFullDiskAccess { self.phase = .needsFullDiskAccess }
                 else if !result.locked.isEmpty { self.phase = .needsAccess }
-                else if !self.ejectedDisks.isEmpty || self.mounting { self.phase = .ejected }
+                else if !self.ejectedDisks.isEmpty || self.isMounting { self.phase = .ejected }
                 else if !result.usb.isEmpty { self.phase = .noDevice }
                 else if !result.thunderbolt.isEmpty { self.phase = .startingUp }
                 else { self.phase = .noDevice }
@@ -666,11 +711,12 @@ final class AppModel: ObservableObject {
     /// One administrator prompt: the bundled helper identifies G-RAID disks as root and makes
     /// only those readable by this user until they disconnect.
     func requestAccess() {
+        guard begin(.requestingAccess) else { return }
         guard let helper = Bundle.main.url(forAuxiliaryExecutable: "graidctl")?.path else {
+            end()
             message = Notice(.problem, "The graidctl helper is missing from the app", "Reinstall G-RAID Utility to fix it.")
             return
         }
-        isWorking = true
         let esc = helper.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         let script = "do shell script (quoted form of \"\(esc)\") & \" grant-access --uid \(getuid())\" with prompt \"G-RAID Utility needs to read the G-RAID's control sectors.\" with administrator privileges"
         Task.detached {
@@ -696,8 +742,7 @@ final class AppModel: ObservableObject {
             let reported = failure
             let ok = granted
             await MainActor.run {
-                self.isWorking = false
-                self.wakingDrives = ok
+                if ok { self.advance(to: .waking) } else { self.end() }
                 if let f = reported { self.message = Notice(.problem, "Access wasn't granted", f) }
                 self.refresh()
             }
@@ -720,7 +765,7 @@ final class AppModel: ObservableObject {
 
     /// Unmount every volume, then eject. If something is using a volume, say which app.
     func eject(_ unit: Unit) {
-        isWorking = true
+        guard begin(.ejecting) else { return }
         message = nil
         suggestDiskUtility = false
         revealVolumeURLs = []
@@ -748,7 +793,7 @@ final class AppModel: ObservableObject {
                     message = Notice(.problem, "The G-RAID couldn't be ejected", apps.isEmpty
                         ? "\(why)."
                         : "It's in use by \(ListFormatter.localizedString(byJoining: apps)). Quit or close files there and try again.")
-                    isWorking = false
+                    end()
                     return
                 }
                 if let why = await DiskOps.eject(bsd) {
@@ -757,7 +802,7 @@ final class AppModel: ObservableObject {
             }
             log([GRAIDEvent(unitID: unit.id, unitName: name(of: unit), category: .connection, severity: .info,
                             title: "Ejected", detail: unit.volumes.map(\.name).joined(separator: ", "))])
-            isWorking = false
+            end()
             units.removeAll { $0.id == unit.id }
             phase = units.isEmpty ? .ejected : .ready
         }
@@ -765,11 +810,11 @@ final class AppModel: ObservableObject {
 
     /// Times random reads to tell whether the drives are spinning (works while ejected too).
     func checkSpinState() {
+        guard begin(.spinCheck) else { return }
         let path: String?
         if phase == .ejected, let bsd = ejectedDisks.sorted().first { path = "/dev/r" + bsd }
         else { path = selected?.path }
-        guard let path else { return }
-        isWorking = true
+        guard let path else { end(); return }
         suggestDiskUtility = false
         revealVolumeURLs = []
         message = Notice(.info, "Checking whether the drives are spinning…")
@@ -777,7 +822,7 @@ final class AppModel: ObservableObject {
             let notice: Notice
             do { notice = Notice(.info, describeSpinState(try measureReadLatency(path: path))) }
             catch { notice = Notice(.problem, "Couldn't check whether the drives are spinning", "\(error)") }
-            await MainActor.run { self.message = notice; self.isWorking = false }
+            await MainActor.run { self.message = notice; self.end() }
         }
     }
 
@@ -785,8 +830,7 @@ final class AppModel: ObservableObject {
     /// they no longer exist (APFS containers can be torn down by the eject), mount the whole disk
     /// and unmount any system partition (EFI and so on) that came up with it.
     func mountAgain() {
-        isWorking = true
-        mounting = true
+        guard begin(.mounting(.running)) else { return }
         message = nil
         suggestDiskUtility = false
         revealVolumeURLs = []
@@ -818,15 +862,14 @@ final class AppModel: ObservableObject {
             }
             ejectedVolumes = [:]
             ejectedDisks = []
-            isWorking = false
             if let f = failure {
-                mounting = false
+                end()
                 message = Notice(.problem, "The G-RAID couldn't be mounted", f)
             } else {
                 // The mount is done, but the screen changes only after the next status read,
                 // which waits for the drives to spin up (one after the other, ~14 s each).
                 // Keep "Mounting…" up until that read comes back.
-                awaitingReadAfterMount = true
+                advance(to: .mounting(.awaitingFirstRead))
             }
             scheduleRefresh(after: 1)
         }
@@ -834,7 +877,7 @@ final class AppModel: ObservableObject {
 
     /// Mount one partition (a volume, or a system partition such as EFI when asked for).
     func mount(_ p: Partition) {
-        isWorking = true
+        guard begin(.partitionOp) else { return }
         message = nil
         suggestDiskUtility = false
         revealVolumeURLs = []
@@ -849,14 +892,14 @@ final class AppModel: ObservableObject {
                 if why == "" { why = nil }   // cancelled the password prompt: say nothing
             }
             if let why { message = Notice(.problem, "\(p.name) couldn't be mounted", why) }
-            isWorking = false
+            end()
             scheduleRefresh(after: 0.5)
         }
     }
 
     /// Unmount one partition, leaving the rest of the G-RAID mounted.
     func unmount(_ p: Partition) {
-        isWorking = true
+        guard begin(.partitionOp) else { return }
         message = nil
         suggestDiskUtility = false
         revealVolumeURLs = []
@@ -874,7 +917,7 @@ final class AppModel: ObservableObject {
                     ? why
                     : "It's in use by \(ListFormatter.localizedString(byJoining: apps)). Quit or close files there and try again.")
             }
-            isWorking = false
+            end()
             scheduleRefresh(after: 0.5)
         }
     }
@@ -882,8 +925,7 @@ final class AppModel: ObservableObject {
     /// Returns false, doing nothing, while another operation is running.
     @discardableResult
     func changeMode(unit: Unit, mode: TargetMode, name: String, volume: VolumeChoice? = nil) -> Bool {
-        guard !isWorking else { return false }
-        isWorking = true
+        guard begin(.changingMode) else { return false }
         message = nil
         suggestDiskUtility = false
         revealVolumeURLs = []
@@ -942,7 +984,7 @@ final class AppModel: ObservableObject {
                 } else {
                     self.message = reported
                     self.suggestDiskUtility = ok
-                    self.isWorking = false
+                    self.end()
                     self.scheduleRefresh()
                 }
             }

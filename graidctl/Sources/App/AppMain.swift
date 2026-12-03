@@ -19,13 +19,13 @@ struct GRAIDUtilityApp: App {
             CommandMenu("Device") {
                 Button("Refresh") { model.refreshNow() }
                     .keyboardShortcut("r")
-                    .disabled(model.isWorking)
+                    .disabled(!model.canStartOperation)
                 Divider()
                 Button("Eject") { if let u = model.selected { model.eject(u) } }
                     .keyboardShortcut("e")
-                    .disabled(model.isWorking || model.phase != .ready || !(model.selected?.hasMountedPartitions ?? false))
+                    .disabled(!model.canStartOperation || model.phase != .ready || !(model.selected?.hasMountedPartitions ?? false))
                 Button("Mount Again") { model.mountAgain() }
-                    .disabled(model.isWorking || model.phase != .ejected)
+                    .disabled(!model.canStartOperation || model.phase != .ejected)
                 Menu("Partitions") {
                     if let u = model.selected, model.phase == .ready, !u.partitions.isEmpty {
                         ForEach(u.partitions) { p in
@@ -42,12 +42,12 @@ struct GRAIDUtilityApp: App {
                         Text("No partitions")
                     }
                 }
-                .disabled(model.isWorking || model.phase != .ready)
+                .disabled(!model.canStartOperation || model.phase != .ready)
                 Button("Check Drive Spin State") { model.checkSpinState() }
-                    .disabled(model.isWorking || !(model.phase == .ready || model.phase == .ejected))
+                    .disabled(!model.canStartOperation || !(model.phase == .ready || model.phase == .ejected))
                 Divider()
                 Button("Speed Test…") { if let u = model.selected { model.startSpeedTest(u) } }
-                    .disabled(model.phase != .ready || (model.selected?.writableVolumes.isEmpty ?? true))
+                    .disabled(!model.canStartOperation || model.speedTest != nil || model.phase != .ready || (model.selected?.writableVolumes.isEmpty ?? true))
                 Button("Export Health Report…") { if let u = model.selected { HealthReport.export(unit: u, events: model.recentEvents) } }
                     .keyboardShortcut("e", modifiers: [.command, .shift])
                     .disabled(model.phase != .ready)

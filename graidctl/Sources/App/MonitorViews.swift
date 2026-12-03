@@ -220,8 +220,9 @@ struct MenuBarContent: View {
         case .scanning: Text("Checking…")
         case .startingUp: Text("G-RAID connected: starting up…")
         case .ejected:
-            Text("G-RAID ejected: safe to unplug")
-            Button("Mount Again") { model.mountAgain() }
+            Text(model.isMounting ? "G-RAID mounting…" : "G-RAID ejected: safe to unplug")
+            Button(model.isMounting ? "Mounting…" : "Mount Again") { model.mountAgain() }
+                .disabled(!model.canStartOperation)
         }
         if let last = model.recentEvents.last {
             Divider()

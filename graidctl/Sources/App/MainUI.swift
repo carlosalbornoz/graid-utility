@@ -195,14 +195,14 @@ struct ContentView: View {
             if Pref.monitor { NSApp.setActivationPolicy(.accessory) }
         }
         .sheet(isPresented: Binding(get: { model.speedTest != nil }, set: { if !$0 { model.speedTest = nil } })) {
-            if let test = model.speedTest { SpeedTestSheet(test: test) { model.speedTest = nil } }
+            if let test = model.speedTest { SpeedTestSheet(test: test, canStart: model.canStartOperation) { model.speedTest = nil } }
         }
     }
 
     /// Action button for the notice bar: cancelling a reconnect wait takes precedence over
     /// revealing created volumes, which takes precedence over opening Disk Utility.
     private var noticeAction: (String, () -> Void)? {
-        if model.waitingForReconnect {
+        if case .waitingForReconnect = model.activity {
             return ("Cancel", { model.cancelWait() })
         }
         if !model.revealVolumeURLs.isEmpty {
@@ -216,7 +216,7 @@ struct ContentView: View {
     }
 
     private func dismissNotice() {
-        if model.waitingForReconnect {
+        if case .waitingForReconnect = model.activity {
             model.cancelWait()
             return
         }
@@ -235,7 +235,7 @@ struct ContentView: View {
             return s
         case .scanning: return "Looking for a G-RAID…"
         case .needsFullDiskAccess: return "G-RAID found · Needs Full Disk Access"
-        case .needsAccess: return model.waitingForUnlockService ? "G-RAID found · Unlocking…" : model.wakingDrives ? "G-RAID found · Waking the drives…" : "G-RAID found · Waiting for access"
+        case .needsAccess: return model.waitingForUnlockService ? "G-RAID found · Unlocking…" : model.isWaking ? "G-RAID found · Waking the drives…" : "G-RAID found · Waiting for access"
         case .noDevice: return model.usbGRAIDs.isEmpty ? "No G-RAID detected · Waiting for connection…" : "G-RAID connected over USB"
         case .startingUp: return model.startingUpTooLong ? "G-RAID found · Disk hasn't appeared" : "G-RAID found · Starting up…"
         case .ejected: return "Ejected · Safe to unplug"
@@ -257,15 +257,15 @@ struct MainToolbar: ToolbarContent {
                 .help("Choose which G-RAID to show")
             }
             if model.phase == .ready && !model.lockedDisks.isEmpty {
-                Button("Allow Access…") { model.requestAccess() }.disabled(model.isWorking)
+                Button("Allow Access…") { model.requestAccess() }.disabled(!model.canStartOperation)
             }
             if model.phase == .ready, let u = model.selected, u.hasMountedPartitions {
                 Button { model.eject(u) } label: { Label("Eject", systemImage: "eject") }
-                    .help("Eject (⌘E)").disabled(model.isWorking)
+                    .help("Eject (⌘E)").disabled(!model.canStartOperation)
             }
             // While busy, the spinner takes Refresh's place so the glass pill keeps its size.
             Button { model.refreshNow() } label: {
-                if model.isWorking {
+                if model.isBusy {
                     ProgressView().controlSize(.small).frame(width: 16, height: 16)
                 } else {
                     switch model.userRefresh {
@@ -280,8 +280,8 @@ struct MainToolbar: ToolbarContent {
                 }
             }
             .animation(.easeOut(duration: 0.2), value: model.userRefresh)
-            .help(model.isWorking ? "Working…" : model.userRefresh == .running ? "Refreshing…" : "Refresh (⌘R)")
-            .disabled(model.isWorking)
+            .help(model.isBusy ? "Working…" : model.userRefresh == .running ? "Refreshing…" : "Refresh (⌘R)")
+            .disabled(!model.canStartOperation)
         }
         trailingMargin
     }
@@ -421,7 +421,7 @@ struct OverviewPanel: View {
                 Label(p.name, systemImage: "externaldrive").font(.callout.weight(.medium))
                 Text("Not mounted").font(.callout).foregroundStyle(.secondary)
                 Spacer()
-                if p.mountable { Button("Mount") { model.mount(p) }.disabled(model.isWorking) }
+                if p.mountable { Button("Mount") { model.mount(p) }.disabled(!model.canStartOperation) }
             }
         } else {
             HStack {
@@ -438,9 +438,10 @@ struct OverviewPanel: View {
             Menu {
                 ForEach(writable, id: \.url) { v in Button(v.name) { model.startSpeedTest(unit, volume: v) } }
             } label: { Label("Speed Test", systemImage: "speedometer").frame(maxWidth: .infinity) }
+                .disabled(!model.canStartOperation)
         } else {
             Button { model.startSpeedTest(unit) } label: { Label("Speed Test", systemImage: "speedometer").frame(maxWidth: .infinity) }
-                .disabled(writable.isEmpty)
+                .disabled(writable.isEmpty || !model.canStartOperation)
                 .help(writable.isEmpty ? "Mount a volume that can be written to first" : "Write and read a temporary file to measure speed")
         }
     }
@@ -496,7 +497,7 @@ struct ArrayTab: View {
                 Spacer(minLength: 16)
                 Button("Change RAID Mode…") { openSheet(nil) }
                     .controlSize(.large)
-                    .disabled(blocker != nil || model.isWorking)
+                    .disabled(blocker != nil || !model.canStartOperation)
                     .help("Choose Individual, RAID 0 or RAID 1. Erases both disks.")
                     .overlay {
                         // A disabled button ignores the mouse, so the reason lives on a layer over
@@ -1124,9 +1125,9 @@ struct VolumesTab: View {
             Spacer(minLength: 8)
             if let url = v.mountURL {
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                Button("Unmount") { model.unmount(v) }.disabled(model.isWorking)
+                Button("Unmount") { model.unmount(v) }.disabled(!model.canStartOperation)
             } else if v.mountable {
-                Button("Mount") { model.mount(v) }.disabled(model.isWorking)
+                Button("Mount") { model.mount(v) }.disabled(!model.canStartOperation)
             }
         }
     }
@@ -1167,9 +1168,9 @@ struct VolumesTab: View {
                             Text(otherDetail(p)).foregroundStyle(.secondary).lineLimit(1)
                             Spacer()
                             if p.isMounted {
-                                Button("Unmount") { model.unmount(p) }.buttonStyle(.link).disabled(model.isWorking)
+                                Button("Unmount") { model.unmount(p) }.buttonStyle(.link).disabled(!model.canStartOperation)
                             } else if p.mountable {
-                                Button("Mount…") { model.mount(p) }.buttonStyle(.link).disabled(model.isWorking)
+                                Button("Mount…") { model.mount(p) }.buttonStyle(.link).disabled(!model.canStartOperation)
                                     .help("Asks for an administrator password if macOS requires one")
                             }
                         }
@@ -1307,7 +1308,7 @@ struct ActivityTab: View {
     /// The last measured speed on this unit, or a way to measure it.
     @ViewBuilder private var speedTest: some View {
         let last = model.lastSpeedTest(unit)
-        let canRun = !unit.writableVolumes.isEmpty && !model.isWorking
+        let canRun = !unit.writableVolumes.isEmpty && model.canStartOperation
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 3) {

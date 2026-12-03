@@ -180,9 +180,9 @@ struct RenderPreviews {
         setup.fullDiskAccess = true; setup.oldCopies = []; setup.oldTrashed = true
         let mid = AppModel(); mid.lockedDisks = ["disk4"]; mid.phase = .needsAccess
         render("setup-allow-access", mid)
-        mid.wakingDrives = true
+        mid.previewActivity(.waking)
         render("setup-waking-drives", mid)
-        let wakeMain = AppModel(); wakeMain.lockedDisks = ["disk4"]; wakeMain.phase = .needsAccess; wakeMain.wakingDrives = true
+        let wakeMain = AppModel(); wakeMain.lockedDisks = ["disk4"]; wakeMain.phase = .needsAccess; wakeMain.previewActivity(.waking)
         UserDefaults.standard.set(true, forKey: Pref.setupDone)
         render("needs-access-waking", wakeMain)
         UserDefaults.standard.set(false, forKey: Pref.setupDone)
@@ -235,7 +235,7 @@ struct RenderPreviews {
         render("starting-up", starting)
         let ejected = AppModel(); ejected.phase = .ejected
         render("ejected", ejected)
-        ejected.mounting = true
+        ejected.previewActivity(.mounting(.running))
         render("ejected-mounting", ejected)
         func trace(_ base: Double, upTo end: Double, wobble: Double) -> [SpeedSample] {
             stride(from: 0.02, through: end, by: 0.02).map { x in SpeedSample(at: x, mbps: base + wobble * sin(x * 37) + (x > 0.8 ? -40 * (x - 0.8) * 5 : 0)) }

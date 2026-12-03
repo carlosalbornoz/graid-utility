@@ -266,10 +266,10 @@ struct SetupView: View {
             return AnyView(SetupRow(state: .done, title: "G-RAID connected",
                                     detail: [u?.model.name, u.map { $0.currentTarget?.chip ?? modeText($0.caps.currentMode) }, u?.capacityText].compactMap { $0 }.joined(separator: " · ")) { EmptyView() })
         case .needsAccess:
-            if model.isWorking {
+            if model.activity == .requestingAccess {
                 return AnyView(SetupRow(state: .waiting, title: title, detail: "Waiting for your password…") { EmptyView() })
             }
-            if model.wakingDrives {
+            if model.isWaking {
                 return AnyView(SetupRow(state: .waiting, title: title,
                                         detail: "Access allowed. Waking the drives… this can take about 30 seconds.") { EmptyView() })
             }
@@ -278,7 +278,7 @@ struct SetupView: View {
             }
             return AnyView(SetupRow(state: .needed, title: title,
                                     detail: "Found on Thunderbolt. Reading it needs your administrator password, once each time it's connected.") {
-                Button("Allow Access…") { model.requestAccess() }.disabled(model.isWorking)
+                Button("Allow Access…") { model.requestAccess() }.disabled(!model.canStartOperation)
             })
         case .needsFullDiskAccess:
             return AnyView(SetupRow(state: .needed, title: title, detail: "Found on Thunderbolt. Allow Full Disk Access first.") { EmptyView() })

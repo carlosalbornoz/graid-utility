@@ -96,11 +96,11 @@ struct AccessView: View {
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 460)
-            if model.isWorking || model.wakingDrives {
+            if model.activity == .requestingAccess || model.activity == .waking {
                 // The first read after the password wakes the drives: ~30 s with nothing else to show.
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(model.isWorking ? "Waiting for your password…" : "Access allowed. Waking the drives… this can take about 30 seconds.")
+                    Text(model.activity == .requestingAccess ? "Waiting for your password…" : "Access allowed. Waking the drives… this can take about 30 seconds.")
                         .foregroundStyle(.secondary)
                 }
                 .frame(height: 32)
@@ -108,6 +108,7 @@ struct AccessView: View {
                 Button("Allow Access…") { model.requestAccess() }
                     .controlSize(.large)
                     .keyboardShortcut(.defaultAction)
+                    .disabled(!model.canStartOperation)
             }
             Text("Found: \(model.lockedDisks.joined(separator: ", "))").font(.caption).foregroundStyle(.tertiary)
         }
@@ -281,7 +282,7 @@ struct ChangeModeSheet: View {
     private var problem: String? { problem(for: form.choice) }
 
     private func problem(for choice: TargetMode?) -> String? {
-        if model.isWorking { return "Another operation is in progress." }
+        if !model.canStartOperation { return "Another operation is in progress." }
         if let blocker = liveUnit.modeChangeBlocker { return blocker }
         guard let c = choice else { return nil }
         if c == liveUnit.currentTarget { return "The G-RAID is already in \(c.label) mode." }

@@ -415,6 +415,7 @@ final class SpeedTest: ObservableObject {
 
 struct SpeedTestSheet: View {
     @ObservedObject var test: SpeedTest
+    var canStart: Bool = true
     let close: () -> Void
 
     var body: some View {
@@ -462,7 +463,7 @@ struct SpeedTestSheet: View {
                     Button("Done", action: close).keyboardShortcut(.cancelAction)
                     Button(test.stage == .ready ? "Start" : "Run Again") { test.start() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(!test.enoughSpace)
+                        .disabled(!test.enoughSpace || !canStart)
                 }
             }
         }
@@ -593,19 +594,19 @@ struct EjectedView: View {
             asset("Img_Device_GRAID").resizable().scaledToFit().frame(height: 120).opacity(0.6)
             Image(systemName: "eject.circle.fill").font(.title).foregroundStyle(.secondary)
             // While mounting, don't say "safe to unplug": the drives are waking up.
-            Text(model.mounting ? "Mounting the G-RAID…" : "Ejected · safe to unplug").font(.title3.weight(.semibold))
-            Text(model.mounting ? "Waking the drives. This can take about 30 seconds."
-                                : "The utility stops checking the G-RAID while it's ejected.")
+            Text(model.isMounting ? "Mounting the G-RAID…" : "Ejected · safe to unplug").font(.title3.weight(.semibold))
+            Text(model.isMounting ? "Waking the drives. This can take about 30 seconds."
+                                  : "The utility stops checking the G-RAID while it's ejected.")
                 .foregroundStyle(.secondary)
             Button { model.mountAgain() } label: {
-                if model.mounting {
+                if model.isMounting {
                     HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Mounting…") }
                 } else {
                     Text("Mount Again")
                 }
             }
             .controlSize(.large)
-            .disabled(model.isWorking || model.mounting)
+            .disabled(!model.canStartOperation)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

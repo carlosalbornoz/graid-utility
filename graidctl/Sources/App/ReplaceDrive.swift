@@ -231,7 +231,7 @@ struct ReplaceDriveSheet: View {
             Button("Rebuild…") {
                 if let live { memory.rebuildConfirmation = RebuildConfirmation(target: live) }
             }
-            .disabled(model.isWorking || live == nil || problem != nil)
+            .disabled(!model.canStartOperation || live == nil || problem != nil)
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 if let swapped {
@@ -266,7 +266,7 @@ struct ReplaceDriveSheet: View {
                         memory.rebuildConfirmation = nil
                     }
                     .buttonStyle(.borderedProminent).tint(.red)
-                    .disabled(!(confirmation?.checkedFiles ?? false) || !matchesLive || model.isWorking || problem != nil)
+                    .disabled(!(confirmation?.checkedFiles ?? false) || !matchesLive || !model.canStartOperation || problem != nil)
                 }
             }
             .padding(12)
