@@ -297,12 +297,14 @@ final class AppModel: ObservableObject {
     }
     /// Worst health across connected units, for the menu bar icon (nil when none).
     @Published var menuHealth: Unit.Health?
-    /// Faster polling while the window is open; slower in the background.
-    var windowVisible = true {
+    /// Faster polling while the main window is actually on screen; slower in the background.
+    /// Driven by AppKit window/app presence notifications, not SwiftUI view lifetime.
+    var windowVisible = false {
         didSet {
+            guard windowVisible != oldValue else { return }
             rescheduleTimer()
-            // Window reopened after a quiet spell in the background: show fresh status.
-            if windowVisible && !oldValue, phase == .ready, Date().timeIntervalSince(lastUpdated ?? .distantPast) > 15 {
+            // Window became visible after a quiet spell in the background: show fresh status.
+            if windowVisible, started, phase == .ready, Date().timeIntervalSince(lastUpdated ?? .distantPast) > 15 {
                 refresh(quiet: true)
             }
         }

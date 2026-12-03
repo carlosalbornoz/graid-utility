@@ -188,14 +188,13 @@ struct ContentView: View {
         .navigationSubtitle(subtitle)
         .toolbar { MainToolbar(model: model) }
         .onAppear {
-            model.windowVisible = true
             NSApp.setActivationPolicy(.regular)
         }
         .onDisappear {
-            model.windowVisible = false
             // With background monitoring on, live in the menu bar without a Dock icon.
             if Pref.monitor { NSApp.setActivationPolicy(.accessory) }
         }
+        .background(MainWindowPresenceObserver { model.windowVisible = $0 })
         .sheet(isPresented: Binding(get: { model.speedTest != nil }, set: { if !$0 { model.speedTest = nil } })) {
             if let test = model.speedTest { SpeedTestSheet(test: test, canStart: model.canStartOperation) { model.speedTest = nil } }
         }
@@ -230,6 +229,80 @@ struct ContentView: View {
         case .noDevice: return model.usbGRAIDs.isEmpty ? "No G-RAID detected · Waiting for connection…" : "G-RAID connected over USB"
         case .startingUp: return model.startingUpTooLong ? "G-RAID found · Disk hasn't appeared" : "G-RAID found · Starting up…"
         case .ejected: return "Ejected · Safe to unplug"
+        }
+    }
+}
+
+/// Reports whether the hosting NSWindow is actually visible on screen (not closed,
+/// miniaturized, occluded or hidden with the app) so background polling and drive sleep
+/// work reliably.
+private struct MainWindowPresenceObserver: NSViewRepresentable {
+    let onChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.onChange = onChange
+        return view
+    }
+
+    func updateNSView(_ nsView: ObserverView, context: Context) {
+        nsView.onChange = onChange
+    }
+
+    final class ObserverView: NSView {
+        var onChange: ((Bool) -> Void)?
+        private weak var observedWindow: NSWindow?
+        private var closing = false
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window === observedWindow { return }
+            NotificationCenter.default.removeObserver(self)
+            observedWindow = window
+            closing = false
+            guard let window else {
+                onChange?(false)
+                return
+            }
+            let nc = NotificationCenter.default
+            nc.addObserver(self, selector: #selector(updateVisibility), name: NSWindow.didChangeOcclusionStateNotification, object: window)
+            nc.addObserver(self, selector: #selector(windowNotVisible), name: NSWindow.didMiniaturizeNotification, object: window)
+            nc.addObserver(self, selector: #selector(updateVisibility), name: NSWindow.didDeminiaturizeNotification, object: window)
+            nc.addObserver(self, selector: #selector(windowWillClose), name: NSWindow.willCloseNotification, object: window)
+            if let app = NSApp {
+                nc.addObserver(self, selector: #selector(windowNotVisible), name: NSApplication.didHideNotification, object: app)
+                nc.addObserver(self, selector: #selector(updateVisibility), name: NSApplication.didUnhideNotification, object: app)
+            }
+            updateVisibility()
+        }
+
+        @objc private func updateVisibility() {
+            guard !closing, let window = observedWindow else {
+                onChange?(false)
+                return
+            }
+            let visible = window.isVisible
+                && !window.isMiniaturized
+                && !(NSApp?.isHidden ?? false)
+                && window.occlusionState.contains(.visible)
+            onChange?(visible)
+        }
+
+        @objc private func windowWillClose() {
+            closing = true
+            onChange?(false)
+            // Clear once the close turn finishes so a reused SwiftUI window reports visible again on reopen.
+            DispatchQueue.main.async { [weak self] in self?.closing = false }
+        }
+
+        @objc private func windowNotVisible() {
+            onChange?(false)
         }
     }
 }
