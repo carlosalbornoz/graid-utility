@@ -816,6 +816,20 @@ func selfTest() -> Bool {
         check("reconnect: expected present alone matches",
               matchReconnectUnit(expectedID: "aaa", knownIDs: ["aaa"],
                                  candidates: [(id: "aaa", bsdNames: ["disk7"])]) == ["disk7"])
+        check("reconnect: Individual mode with 2 expected disks waits while only 1 disk is present",
+              matchReconnectUnit(expectedID: "aaa", knownIDs: known,
+                                 candidates: [(id: "aaa", bsdNames: ["disk7"])], minDiskCount: 2) == nil)
+        check("reconnect: Individual mode with 2 expected disks matches once both disks are present",
+              matchReconnectUnit(expectedID: "aaa", knownIDs: known,
+                                 candidates: [(id: "aaa", bsdNames: ["disk7", "disk8"])], minDiskCount: 2) == ["disk7", "disk8"])
+        check("reconnect: changed-ID fallback also requires minDiskCount disks",
+              matchReconnectUnit(expectedID: "aaa", knownIDs: known,
+                                 candidates: [(id: "ccc", bsdNames: ["disk7"])], minDiskCount: 2) == nil
+              && matchReconnectUnit(expectedID: "aaa", knownIDs: known,
+                                    candidates: [(id: "ccc", bsdNames: ["disk7", "disk8"])], minDiskCount: 2) == ["disk7", "disk8"])
+        check("reconnect: deadline fallback with minDiskCount 1 matches the single present disk",
+              matchReconnectUnit(expectedID: "aaa", knownIDs: known,
+                                 candidates: [(id: "aaa", bsdNames: ["disk7"])], minDiskCount: 1) == ["disk7"])
     }
 
     // --- Event log file ---

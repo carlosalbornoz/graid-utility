@@ -166,6 +166,9 @@ extension AppModel {
     }
 
     private func waitAndCreateVolumes(for plan: PendingVolumePlan) async {
+        let requiredDisks = plan.mode == .individual ? max(1, plan.expectedDiskCount) : 1
+        var partialMatch: (disks: [String], eventUnitID: String, eventUnitName: String)?
+
         while Date() < plan.deadline {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard isWaiting(for: plan) else { return }
@@ -178,46 +181,47 @@ extension AppModel {
 
             // Require the target mode so a pre-reset disk still reporting the old mode is ignored.
             let eligible = scan.units.filter { $0.caps.currentMode == plan.mode.rawValue }
-            guard var matched = matchReconnectUnit(
+            let candidates = eligible.map { ($0.id, $0.bsdNames) }
+
+            if let matched = matchReconnectUnit(
                 expectedID: plan.unitID,
                 knownIDs: plan.knownIDs,
-                candidates: eligible.map { ($0.id, $0.bsdNames) }
-            ) else { continue }
-
-            var matchedScanUnits = scan.units
-            var matchedEligible = eligible
-
-            // In Individual mode with two drives, give the second disk one extra poll to appear
-            // in case macOS enumerates the two bays slightly apart.
-            if plan.mode == .individual && plan.expectedDiskCount > 1
-                && matched.count < plan.expectedDiskCount && Date() < plan.deadline {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard isWaiting(for: plan) else { return }
-                let retrySkip = ejectedDisks
-                let rescan = await Task.detached(priority: .userInitiated) {
-                    Self.scan(skipping: retrySkip)
-                }.value
-                guard isWaiting(for: plan) else { return }
-                let retryEligible = rescan.units.filter { $0.caps.currentMode == plan.mode.rawValue }
-                if let updated = matchReconnectUnit(
-                    expectedID: plan.unitID,
-                    knownIDs: plan.knownIDs,
-                    candidates: retryEligible.map { ($0.id, $0.bsdNames) }
-                ) {
-                    matched = updated
-                    matchedScanUnits = rescan.units
-                    matchedEligible = retryEligible
-                }
+                candidates: candidates,
+                minDiskCount: requiredDisks
+            ) {
+                let matchedUnit = eligible.first { $0.bsdNames == matched }
+                let eventUnitID = matchedUnit?.id ?? plan.unitID
+                let eventUnitName = matchedUnit.map { Self.names(scan.units)[$0.id] ?? $0.baseName } ?? plan.unitName
+                await createVolumes(for: plan, on: matched, eventUnitID: eventUnitID, eventUnitName: eventUnitName)
+                return
             }
 
-            let matchedUnit = matchedEligible.first { $0.bsdNames == matched }
-            let eventUnitID = matchedUnit?.id ?? plan.unitID
-            let eventUnitName = matchedUnit.map { Self.names(matchedScanUnits)[$0.id] ?? $0.baseName } ?? plan.unitName
-            await createVolumes(for: plan, on: matched, eventUnitID: eventUnitID, eventUnitName: eventUnitName)
-            return
+            // In Individual mode with two drives, keep polling until both disks appear or the
+            // deadline passes; track the latest single-disk match for the deadline fallback.
+            if requiredDisks > 1 {
+                if let partial = matchReconnectUnit(
+                    expectedID: plan.unitID,
+                    knownIDs: plan.knownIDs,
+                    candidates: candidates,
+                    minDiskCount: 1
+                ) {
+                    let matchedUnit = eligible.first { $0.bsdNames == partial }
+                    let eventUnitID = matchedUnit?.id ?? plan.unitID
+                    let eventUnitName = matchedUnit.map { Self.names(scan.units)[$0.id] ?? $0.baseName } ?? plan.unitName
+                    partialMatch = (partial, eventUnitID, eventUnitName)
+                } else {
+                    partialMatch = nil
+                }
+            }
         }
 
         guard isWaiting(for: plan) else { return }
+        if let partial = partialMatch {
+            await createVolumes(for: plan, on: partial.disks,
+                                eventUnitID: partial.eventUnitID, eventUnitName: partial.eventUnitName,
+                                missingExpectedDisk: true)
+            return
+        }
         finishVolumeCreation(
             for: plan,
             notice: Notice(
@@ -230,7 +234,8 @@ extension AppModel {
     }
 
     private func createVolumes(for plan: PendingVolumePlan, on matchedDisks: [String],
-                               eventUnitID: String, eventUnitName: String) async {
+                               eventUnitID: String, eventUnitName: String,
+                               missingExpectedDisk: Bool = false) async {
         let sortedDisks = matchedDisks.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
         let jobs = volumeJobs(mode: plan.mode, name: plan.choice.name, format: plan.choice.format, disks: sortedDisks)
         guard !jobs.isEmpty else {
@@ -306,8 +311,16 @@ extension AppModel {
             title: "Volume created",
             detail: "\(plan.choice.format.label) · \(createdNames.joined(separator: ", "))"
         )])
-        let detail = urls.isEmpty ? "The volume was created, though macOS hasn't mounted it yet." : nil
-        let action: NoticeAction = urls.isEmpty ? .openDiskUtility : .reveal(urls)
+        let detail: String?
+        let action: NoticeAction
+        if missingExpectedDisk {
+            let mountNote = urls.isEmpty ? " macOS hasn't mounted the created volume yet." : ""
+            detail = "Only one disk appeared before the wait timed out. Create a volume on the second disk in Disk Utility when it appears.\(mountNote)"
+            action = .openDiskUtility
+        } else {
+            detail = urls.isEmpty ? "The volume was created, though macOS hasn't mounted it yet." : nil
+            action = urls.isEmpty ? .openDiskUtility : .reveal(urls)
+        }
         finishVolumeCreation(
             for: plan,
             notice: Notice(.done, "Switched to \(plan.mode.label) and created \(quotedNames)", detail, action: action)
