@@ -174,6 +174,34 @@ final class AppModel: ObservableObject {
                 return true
             }
         }
+
+        /// Non-nil while quitting should be blocked or confirmed.
+        var quitProtection: (title: String, detail: String, allowQuitAnyway: Bool)? {
+            switch self {
+            case .changingMode:
+                return ("G-RAID Utility is finishing a mode change",
+                        "Wait for the G-RAID to answer before quitting.",
+                        false)
+            case .waitingForReconnect:
+                return ("G-RAID Utility is finishing a mode change",
+                        "It's waiting for the G-RAID to reconnect so it can create the new volume. If you quit now, the mode change still completes, and you can create the volume yourself in Disk Utility.",
+                        true)
+            case .creatingVolume:
+                return ("G-RAID Utility is creating the new volume",
+                        "Wait for the format to finish before quitting.",
+                        false)
+            case .rebuilding:
+                return ("G-RAID Utility is starting a rebuild",
+                        "Wait for the G-RAID to answer before quitting.",
+                        false)
+            case .ejecting:
+                return ("G-RAID Utility is ejecting the G-RAID",
+                        "Wait for the volumes to finish unmounting before quitting.",
+                        false)
+            case .idle, .requestingAccess, .waking, .mounting, .partitionOp, .spinCheck:
+                return nil
+            }
+        }
     }
 
     static let shared = AppModel()
