@@ -181,19 +181,33 @@ func crc32(_ bytes: [UInt8]) -> UInt32 {
 // MARK: - Packet encoding
 
 struct Command {
+    enum RetryPolicy: Equatable {
+        case upTo(Int)
+        case once
+
+        var maxAttempts: Int {
+            switch self {
+            case .upTo(let n): return max(1, n)
+            case .once: return 1
+            }
+        }
+    }
+
     let control: [UInt8]      // flags, class, cascade, port
     let command: [UInt8]      // opcode, 0xCF, p1, p2
     let data: [UInt8]?        // 128 bytes for long packets
     let replyLength: Int
     let timeout: TimeInterval
+    let retry: RetryPolicy
 
     private init(control: [UInt8], command: [UInt8], data: [UInt8]? = nil,
-                 replyLength: Int = 0, timeout: TimeInterval = 3) {
+                 replyLength: Int = 0, timeout: TimeInterval = 3, retry: RetryPolicy = .upTo(3)) {
         self.control = control
         self.command = command
         self.data = data
         self.replyLength = replyLength
         self.timeout = timeout
+        self.retry = retry
     }
 
     static let identify = Command(control: [0x00, 0x04, 0xEF, 0xFF], command: [0x10, 0xCF, 0xDF, 0xEF], timeout: 1.5)
@@ -219,7 +233,8 @@ struct Command {
     }
     static func modeChange(payload: [UInt8]) -> Command {
         precondition(payload.count == 128)
-        return Command(control: [0x01, 0x05, 0x00, 0x00], command: [0xB0, 0xCF, 0x13, 0x88], data: payload, timeout: 8)
+        return Command(control: [0x01, 0x05, 0x00, 0x00], command: [0xB0, 0xCF, 0x13, 0x88],
+                       data: payload, timeout: 8, retry: .once)
     }
 
     /// The in-memory packet the CRC is computed over.
@@ -394,8 +409,8 @@ final class Device {
     /// Self-test shortens the ack wait. Nil uses the command's own timeout.
     var ackTimeout: TimeInterval?
 
-    /// Send a command and wait for a final ack. Retries up to 3 times like the original
-    /// app, but stops early on a timeout, as the app does.
+    /// Send a command and wait for a final ack, following the command's retry policy (up to 3
+    /// attempts for queries, once for ModeChange). Stops early on a timeout.
     /// One command at a time per process: interleaved packets from two threads would corrupt
     /// each other (the controller decodes one read sequence).
     static let ioLock = NSLock()
@@ -407,7 +422,7 @@ final class Device {
         var last: Ack = .refused(0xFF)
         let grace: TimeInterval = cmd.replyLength > 0 ? 1.0 : 0.3
         let limit = ackTimeout ?? cmd.timeout
-        for _ in 0..<3 {
+        for _ in 0..<cmd.retry.maxAttempts {
             // Per attempt: an earlier attempt the controller refused says nothing about whether
             // this one reached it. A read failing before this attempt's packet is fully sent
             // must not look like a delivered command (see performModeChange).
@@ -1043,26 +1058,113 @@ func wakeDisks(primary: Device, otherPaths: [String]) -> [String] {
     return awake
 }
 
-func performModeChange(dev: Device, bsdNames: [String], payload: [UInt8]) throws -> ModeChangeOutcome {
+/// What a ModeChange (0xB0) command asked the controller to do, passed explicitly so
+/// `performModeChange` can verify an ambiguous outcome without sniffing the payload.
+enum ModeChangeExpectation: Equatable {
+    case modeChange(mode: TargetMode, name: String)
+    case rebuild(targetBay: Int)
+
+    func matches(caps: Capabilities, raid: RaidStatus, disks: DiskStatus) -> Bool {
+        switch self {
+        case .modeChange(let mode, let name):
+            guard caps.currentMode == mode.rawValue else { return false }
+            // Individual mode has no array name on hardware.
+            if mode == .individual { return true }
+            let expected = String(decoding: name.utf8.prefix(15), as: UTF8.self)
+                .trimmingCharacters(in: .whitespaces)
+            return caps.raidSetName == expected
+        case .rebuild(let targetBay):
+            if raid.volume(0).status == 2 { return true }
+            if let port = disks.presentPorts.first(where: { $0.index == targetBay }),
+               port.status == 1 || port.status == 0x11 { return true }
+            return false
+        }
+    }
+
+    func stateSummary(caps: Capabilities, raid: RaidStatus, disks: DiskStatus) -> String {
+        switch self {
+        case .modeChange:
+            let name = caps.raidSetName.isEmpty ? "unnamed" : "“\(caps.raidSetName)”"
+            return "\(modeText(caps.currentMode)) (\(name))"
+        case .rebuild(let targetBay):
+            let vol = volumeStatusText(raid.volume(0).status)
+            let bay = disks.presentPorts.first(where: { $0.index == targetBay }).map { diskStatusText($0.status) } ?? "Empty"
+            return "\(modeText(caps.currentMode)), \(vol), Bay \(targetBay + 1) \(bay)"
+        }
+    }
+
+    var actionLabel: String {
+        switch self {
+        case .modeChange: return "Mode change"
+        case .rebuild: return "Rebuild"
+        }
+    }
+}
+
+/// Re-read controller status after a non-success ModeChange outcome (including ENXIO during the
+/// reply). Reopens by path for real devices when the old fd fails, waiting briefly for the
+/// controller to come back. Never resends ModeChange.
+private func verifyAfterModeChange(dev: Device, timeout: TimeInterval) -> (Capabilities, RaidStatus, DiskStatus)? {
+    let deadline = Date().addingTimeInterval(timeout)
+    var current: Device? = dev
+    while true {
+        if let d = current {
+            do {
+                return try fetchAll(d)
+            } catch is SectorReadError where dev.simulator == nil {
+                // A reset invalidates the old fd; drop it so we reopen by path.
+                current = nil
+            } catch {
+            }
+        }
+        if current == nil, dev.simulator == nil, let reopened = try? Device(path: dev.path) {
+            reopened.verbose = dev.verbose
+            reopened.ackTimeout = dev.ackTimeout
+            current = reopened
+            do {
+                return try fetchAll(reopened)
+            } catch is SectorReadError {
+                current = nil
+            } catch {
+            }
+        }
+        if Date() >= deadline { return nil }
+        usleep(100_000)
+    }
+}
+
+func performModeChange(dev: Device, bsdNames: [String], payload: [UInt8],
+                       expecting: ModeChangeExpectation, verifyTimeout: TimeInterval? = nil) throws -> ModeChangeOutcome {
     if oldConfiguratorRunning() { throw ToolError(oldConfiguratorText) }
     let awake = wakeDisks(primary: dev, otherPaths: bsdNames.map { "/dev/r\($0)" })
     guard awake.contains(dev.path) else { throw ToolError("The G-RAID didn't respond after waking its disks. Nothing was changed; try again in a minute.") }
     for d in Set(bsdNames).sorted() { try unmountDisk(d) }
-    let outcome: CommandResult
+    let failureAck: Ack?
+    let resetDuringReply: Bool
     do {
-        outcome = try dev.execute(.modeChange(payload: payload))
+        let outcome = try dev.execute(.modeChange(payload: payload))
+        if outcome.ok { return .accepted }
+        failureAck = outcome.ack
+        resetDuringReply = false
     } catch {
-        // The controller resets the array the moment it accepts a mode change (or a rebuild,
-        // which is a mode-change payload), so the disk can disappear before the reply is read.
-        // A read failing after the whole packet was sent (sentOpcode) therefore means the
-        // command was delivered, not that it failed. The same error before that — the disk
-        // went away on its own — means nothing was started.
+        // A read error before the whole packet reached the controller means nothing was sent.
         guard dev.sentOpcode == 0xB0, (error as? SectorReadError)?.diskGone == true else { throw error }
-        return .accepted
+        failureAck = nil
+        resetDuringReply = true
     }
-    if outcome.ok { return .accepted }
-    if outcome.ack == .timeout { return .noAck }
-    throw ToolError("Mode change failed: \(outcome.ack)")
+    // Never resend 0xB0. Re-read the controller to decide whether the command took effect.
+    let wait = verifyTimeout ?? (dev.ackTimeout.map { min($0, 2) } ?? 5)
+    guard let (caps, raid, disks) = verifyAfterModeChange(dev: dev, timeout: wait) else {
+        // The controller resets the array the moment it accepts a mode change or rebuild, so
+        // ENXIO right after sending 0xB0 followed by a bus drop counts as accepted.
+        return resetDuringReply ? .accepted : .noAck
+    }
+    if expecting.matches(caps: caps, raid: raid, disks: disks) { return .accepted }
+    let state = expecting.stateSummary(caps: caps, raid: raid, disks: disks)
+    if let ack = failureAck {
+        throw ToolError("\(expecting.actionLabel) failed (\(ack)); controller reports \(state).")
+    }
+    throw ToolError("\(expecting.actionLabel) did not apply (controller reset during reply); controller reports \(state).")
 }
 
 // MARK: - Firmware dump (read-only)

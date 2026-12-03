@@ -79,7 +79,8 @@ func selfTest() -> Bool {
         check("simulator: RAID 0 volume size", Double(r3.volume(0).bytesPerBlock) * Double(r3.volume(0).totalBlocks) == 8_001_490_518_016)
         check("simulator: two HGST disks", d3.presentPorts.map(\.model) == ["HGST HUS724040ALE640", "HGST HUS724040ALE640"])
         let payload = modeChangePayload(mode: .raid1, name: "MIRROR", disks: d3)
-        let outcome = try? performModeChange(dev: sdev, bsdNames: [], payload: payload)
+        let outcome = try? performModeChange(dev: sdev, bsdNames: [], payload: payload,
+                                             expecting: .modeChange(mode: .raid1, name: "MIRROR"))
         check("simulator: mode change accepted", outcome == .accepted)
         check("device: remembers the last command fully sent", sdev.sentOpcode == 0xB0)
         check("guard: known firmware, same enclosure is allowed", controllerProblem(caps: c3, expectedID: c3.uniqueID) == nil)
@@ -95,12 +96,16 @@ func selfTest() -> Bool {
         let race = ControllerSimulator()
         race.resetsOnModeChange = true
         let rdev = Device(simulator: race)
+        rdev.ackTimeout = 0.05
         var raceOutcome: ModeChangeOutcome?
         var raceError: String?
-        do { raceOutcome = try performModeChange(dev: rdev, bsdNames: [], payload: modeChangePayload(mode: .raid1, name: "MIRROR", disks: d3)) }
-        catch { raceError = "\(error)" }
+        do {
+            raceOutcome = try performModeChange(dev: rdev, bsdNames: [],
+                                                payload: modeChangePayload(mode: .raid1, name: "MIRROR", disks: d3),
+                                                expecting: .modeChange(mode: .raid1, name: "MIRROR"))
+        } catch { raceError = "\(error)" }
         check("mode change: accepted when the reset beats the reply", raceOutcome == .accepted && raceError == nil)
-        check("mode change: the interrupted command was fully sent", rdev.sentOpcode == 0xB0)
+        check("mode change: the interrupted command was sent exactly once", race.executedOpcodes.filter { $0 == 0xB0 }.count == 1)
         race.detached = false   // the G-RAID comes back after its reset
         if let (c5, _, _) = try? fetchAll(rdev) {
             check("mode change: the change applied during the reset", c5.currentMode == 2 && c5.raidSetName == "MIRROR")
@@ -125,40 +130,57 @@ func selfTest() -> Bool {
           && !DeviceOpenError(path: "/dev/rdisk4", code: EACCES).needsFullDiskAccess
           && "\(DeviceOpenError(path: "/dev/rdisk4", code: EACCES))".hasSuffix("(run with sudo)"))
 
-    // A refused first attempt must not count as delivered: the controller refuses the mode
-    // change, then the disk goes away (a cable pulled) before execute's retry is sent.
+    // ModeChange is sent once: when refused and the disk goes away before the verify read,
+    // performModeChange reports .noAck without resending.
     let mirror = modeChangePayload(mode: .raid1, name: "MIRROR", disks: DiskStatus(raw: ControllerSimulator.capturedDisks))
     let refuser = ControllerSimulator()
     let fdev = Device(simulator: refuser)
+    fdev.ackTimeout = 0.05
     refuser.refuseModeChange = 0xE0
     refuser.detachAfterRefusal = true
     var refusedOutcome: ModeChangeOutcome?
     var refusedError: String?
-    do { refusedOutcome = try performModeChange(dev: fdev, bsdNames: [], payload: mirror) } catch { refusedError = "\(error)" }
-    check("mode change: refused, then the disk gone before the retry, is an error", refusedOutcome == nil && refusedError?.contains("Device not configured") == true)
-    check("mode change: a refused attempt doesn't count as delivered", fdev.sentOpcode == nil)
+    do {
+        refusedOutcome = try performModeChange(dev: fdev, bsdNames: [], payload: mirror,
+                                               expecting: .modeChange(mode: .raid1, name: "MIRROR"))
+    } catch { refusedError = "\(error)" }
+    check("mode change: refused, then disk gone during verify, returns noAck", refusedOutcome == .noAck && refusedError == nil)
     refuser.detached = false
     check("mode change: the refused change wasn't applied", (try? fetchAll(fdev))?.0.currentMode == 1)
-    // Refused once, then accepted on the retry: a normal success.
+    // Refused while responsive: re-read sees the old mode and throws with the current state (never resends).
     refuser.refuseModeChange = 0xE0
-    let retried = try? performModeChange(dev: fdev, bsdNames: [], payload: mirror)
-    check("mode change: accepted on the retry after a refusal", retried == .accepted && (try? fetchAll(fdev))?.0.currentMode == 2)
+    var refusedAliveErr: String?
+    do {
+        _ = try performModeChange(dev: fdev, bsdNames: [], payload: mirror,
+                                  expecting: .modeChange(mode: .raid1, name: "MIRROR"))
+    } catch { refusedAliveErr = "\(error)" }
+    check("mode change: refused while alive throws with current state and does not resend",
+          refusedAliveErr?.contains("0xE0") == true && refusedAliveErr?.contains("Performance - RAID 0") == true
+          && (try? fetchAll(fdev))?.0.currentMode == 1)
+    // Explicit second call after refusal succeeds.
+    let retried = try? performModeChange(dev: fdev, bsdNames: [], payload: mirror,
+                                         expecting: .modeChange(mode: .raid1, name: "MIRROR"))
+    check("mode change: explicit retry after refusal succeeds", retried == .accepted && (try? fetchAll(fdev))?.0.currentMode == 2)
 
-    // A rebuild the controller never acknowledges (status 0xF2) must not be reported as started.
+    // A rebuild whose reply is dropped while the controller still answers unchanged throws with its current state.
     let quiet = ControllerSimulator()
     quiet.dropModeChangeReply = true
     let qdev = Device(simulator: quiet)
-    qdev.ackTimeout = 0.05   // the real mode-change wait is 8 s; the status is what matters
+    qdev.ackTimeout = 0.05
     let beforeCaps = quiet.caps
     let qDisks = DiskStatus(raw: quiet.disks)
     var qOutcome: ModeChangeOutcome?
     var qError: String?
-    do { qOutcome = try performModeChange(dev: qdev, bsdNames: [], payload: rebuildPayload(source: 0, name: "G-RAID", disks: qDisks)) }
-    catch { qError = "\(error)" }
-    let quietReport = rebuildReport(source: 0, outcome: qOutcome ?? .accepted)
-    check("rebuild: status 0xF2 is no acknowledgement", qOutcome == .noAck && qError == nil)
+    do {
+        qOutcome = try performModeChange(dev: qdev, bsdNames: [],
+                                         payload: rebuildPayload(source: 0, name: "G-RAID", disks: qDisks),
+                                         expecting: .rebuild(targetBay: 1))
+    } catch { qError = "\(error)" }
+    let quietReport = rebuildReport(source: 0, outcome: .noAck)
+    check("rebuild: dropped reply verified unchanged throws with current state",
+          qOutcome == nil && qError?.contains("0xF2") == true && qError?.contains("Online") == true)
     check("rebuild: a timeout does not change the array", quiet.caps == beforeCaps)
-    check("rebuild: no acknowledgement is not reported as started", qOutcome == .noAck && !quietReport.started && quietReport.title != "Rebuild started")
+    check("rebuild: no acknowledgement is not reported as started", !quietReport.started && quietReport.title != "Rebuild started")
     let startedReport = rebuildReport(source: 0, outcome: .accepted)
     check("rebuild: an accepted rebuild is reported as started", startedReport.started && startedReport.title == "Rebuild started")
     var tb3caps = ControllerSimulator.capturedCaps
