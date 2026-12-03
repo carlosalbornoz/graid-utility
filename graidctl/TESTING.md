@@ -167,6 +167,14 @@ that was out while the volume was in use.
   Bay 2 even though its order now reads 01, so +0x17 is not the order byte.
 - **Not yet tested:** what happens if the power is cut mid-rebuild (does it resume?).
 
+### Result 2026-12-03: volume creation after a mode change (Phase 3)
+
+- A real mode change from the app with "Create a volume when it reconnects" left on worked end to
+  end: the G-RAID reconnected and the app created the volume by itself. Reported by the user; the
+  mode, format and timings weren't recorded.
+- Offline checks of the same code: `graidctl selftest`, `tests/render_previews.sh`, and
+  `tests/erase_disk_image.sh` (APFS, Mac OS Extended and exFAT on a throwaway disk image).
+
 ## Next: the stale-drive repeat, with evidence (planned)
 
 Goals: (1) find where the controller records "written while degraded", (2) see what makes it swap

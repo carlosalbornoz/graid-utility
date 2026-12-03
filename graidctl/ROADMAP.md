@@ -324,7 +324,7 @@ Mocked up first (`mockups/LiquidGlassMock.swift`, `mockups/render_mock.sh`), the
   "My files are backed up somewhere else" checkbox; the button names the amount
   ("Erase 718 GB and Switch"). Mockups: `mockups/BannerEraseOptions.swift`.
 
-## Phase 3: create the volume after a mode change (item 7) — built 2026-12-03 (self-tested and rendered; not yet seen on hardware)
+## Phase 3: create the volume after a mode change (item 7) — built 2026-12-03, confirmed on hardware the same day, released in 2.4.0
 
 The first real mode change (2026-11-13) hit both gaps this phase closes:
 
@@ -372,7 +372,7 @@ What is built:
   and `matchReconnectUnit`; `tests/render_previews.sh` renders the new sheet states;
   `tests/erase_disk_image.sh` exercises `volumeJobs`, `runPartitionJob`, `findCreatedVolumeURLs`
   and the guardrails end-to-end on a 64 MB throwaway disk image (APFS, JHFS+ and exFAT).
-- **Remaining:** confirm end-to-end on real hardware with spare disks in the enclosure.
+- **Confirmed on hardware 2026-12-03:** a real mode change with volume creation on worked end to end (TESTING.md).
 
 ## Phase 4: firmware backup and sensor probe (items 10–11)
 
