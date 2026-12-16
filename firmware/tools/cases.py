@@ -19,6 +19,3 @@ for s in sites:
         default = None
     entries = ', '.join(f'0x{v:02X}->L_{a:04X}' for v, a in cases)
     print(f'switch at L_{s:04X}: {entries}; default L_{default:04X}' if default is not None else f'switch at {s:04X}: ?')
-    if '--entries' in sys.argv:
-        pass
-print(','.join(f'{a:X}' for s in sites for a in []), file=sys.stderr)
