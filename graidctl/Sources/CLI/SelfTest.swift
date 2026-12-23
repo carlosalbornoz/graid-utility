@@ -36,7 +36,11 @@ func selfTest() -> Bool {
     check("firmware string", c.firmware == "160524000102")
     check("mode decode", modeText(c.currentMode) == "Protected - RAID 1")
     check("set name decode", c.raidSetName == "G-RAID")
-    check("ack status normalization", normalizeAck(0x33) == 0xF4 && normalizeAck(0x20) == 0x20)
+    check("ack parsing",
+          Ack(raw: 0x00) == .done && Ack(raw: 0x20) == .complete && Ack(raw: 0x10) == .inProcess
+          && Ack(raw: 0xE0) == .refused(0xE0) && Ack(raw: 0x33) == .invalid && Ack(raw: 0xF2) == .invalid
+          && Ack.done.isSuccess(replyLength: 0) && !Ack.done.isSuccess(replyLength: 1)
+          && Ack.complete.isSuccess(replyLength: 0) && Ack.complete.isSuccess(replyLength: 1))
 
     var port = [UInt8](repeating: 0, count: 76)
     port.replaceSubrange(4..<12, with: Array("GHTS0100".utf8)) // "HGST1000" byte-swapped per word
@@ -64,9 +68,9 @@ func selfTest() -> Bool {
 
     // --- Simulated controller: the real protocol code against a controller model ---
     let sim = ControllerSimulator()
-    sim.staleReads = 3   // the first reads after each command return the previous reply
+    sim.faults = [0x10: [.stale(3)], 0x11: [.stale(3)], 0x15: [.stale(3)], 0x17: [.stale(3)]]
     let sdev = Device(simulator: sim)
-    let idOK = (try? sdev.execute(.identify))?.status == 0x00
+    let idOK = (try? sdev.execute(.identify)).map { $0.ok && $0.ack == .done } == true
     check("simulator: identify", idOK)
     if let (c3, r3, d3) = try? fetchAll(sdev) {
         check("simulator: stale replies rejected, firmware from captured caps", c3.firmware == "140827300211")
@@ -75,7 +79,8 @@ func selfTest() -> Bool {
         check("simulator: RAID 0 volume size", Double(r3.volume(0).bytesPerBlock) * Double(r3.volume(0).totalBlocks) == 8_001_490_518_016)
         check("simulator: two HGST disks", d3.presentPorts.map(\.model) == ["HGST HUS724040ALE640", "HGST HUS724040ALE640"])
         let payload = modeChangePayload(mode: .raid1, name: "MIRROR", disks: d3)
-        let outcome = try? performModeChange(dev: sdev, bsdNames: [], payload: payload)
+        let outcome = try? performModeChange(dev: sdev, bsdNames: [], payload: payload,
+                                             expecting: .modeChange(mode: .raid1, name: "MIRROR"))
         check("simulator: mode change accepted", outcome == .accepted)
         check("device: remembers the last command fully sent", sdev.sentOpcode == 0xB0)
         check("guard: known firmware, same enclosure is allowed", controllerProblem(caps: c3, expectedID: c3.uniqueID) == nil)
@@ -89,14 +94,20 @@ func selfTest() -> Bool {
         // resets the array before the app reads the reply, so the follow-up ack read fails
         // with "Device not configured" even though the change was delivered.
         let race = ControllerSimulator()
-        race.resetsOnModeChange = true
+        race.faults[0xB0] = [.detach]
         let rdev = Device(simulator: race)
+        rdev.ackTimeout = 0.05
         var raceOutcome: ModeChangeOutcome?
         var raceError: String?
-        do { raceOutcome = try performModeChange(dev: rdev, bsdNames: [], payload: modeChangePayload(mode: .raid1, name: "MIRROR", disks: d3)) }
-        catch { raceError = "\(error)" }
+        do {
+            raceOutcome = try performModeChange(dev: rdev, bsdNames: [],
+                                                payload: modeChangePayload(mode: .raid1, name: "MIRROR", disks: d3),
+                                                expecting: .modeChange(mode: .raid1, name: "MIRROR"))
+        } catch { raceError = "\(error)" }
         check("mode change: accepted when the reset beats the reply", raceOutcome == .accepted && raceError == nil)
-        check("mode change: the interrupted command was fully sent", rdev.sentOpcode == 0xB0)
+        check("mode change: the interrupted command was sent exactly once",
+              race.receivedOpcodes.filter { $0 == 0xB0 }.count == 1
+              && race.executedOpcodes.filter { $0 == 0xB0 }.count == 1)
         race.detached = false   // the G-RAID comes back after its reset
         if let (c5, _, _) = try? fetchAll(rdev) {
             check("mode change: the change applied during the reset", c5.currentMode == 2 && c5.raidSetName == "MIRROR")
@@ -106,7 +117,7 @@ func selfTest() -> Bool {
     }
 
     // A read failing before the whole packet reached the controller must stay an error:
-    // sentOpcode still names the previous command, so nothing was changed.
+    // sentOpcode stays nil, so nothing was changed.
     let gone = ControllerSimulator()
     gone.detached = true
     let gdev = Device(simulator: gone)
@@ -121,42 +132,178 @@ func selfTest() -> Bool {
           && !DeviceOpenError(path: "/dev/rdisk4", code: EACCES).needsFullDiskAccess
           && "\(DeviceOpenError(path: "/dev/rdisk4", code: EACCES))".hasSuffix("(run with sudo)"))
 
-    // A refused first attempt must not count as delivered: the controller refuses the mode
-    // change, then the disk goes away (a cable pulled) before execute's retry is sent.
+    // ModeChange is sent once: when refused and the disk goes away before the verify read,
+    // performModeChange reports .noAck without resending.
     let mirror = modeChangePayload(mode: .raid1, name: "MIRROR", disks: DiskStatus(raw: ControllerSimulator.capturedDisks))
+    let expectMirror = ModeChangeExpectation.modeChange(mode: .raid1, name: "MIRROR")
     let refuser = ControllerSimulator()
     let fdev = Device(simulator: refuser)
-    refuser.refuseModeChange = 0xE0
-    refuser.detachAfterRefusal = true
+    fdev.ackTimeout = 0.05
+    refuser.faults[0xB0] = [.refuse(0xE0)]
+    refuser.faults[0x11] = [.detach]
     var refusedOutcome: ModeChangeOutcome?
     var refusedError: String?
-    do { refusedOutcome = try performModeChange(dev: fdev, bsdNames: [], payload: mirror) } catch { refusedError = "\(error)" }
-    check("mode change: refused, then the disk gone before the retry, is an error", refusedOutcome == nil && refusedError?.contains("Device not configured") == true)
-    check("mode change: a refused attempt doesn't count as delivered", fdev.sentOpcode == nil)
+    do {
+        refusedOutcome = try performModeChange(dev: fdev, bsdNames: [], payload: mirror, expecting: expectMirror)
+    } catch { refusedError = "\(error)" }
+    check("mode change: refused, then disk gone during verify, returns noAck",
+          refusedOutcome == .noAck && refusedError == nil
+          && refuser.receivedOpcodes.filter { $0 == 0xB0 }.count == 1
+          && refuser.executedOpcodes.filter { $0 == 0xB0 }.count == 0)
     refuser.detached = false
     check("mode change: the refused change wasn't applied", (try? fetchAll(fdev))?.0.currentMode == 1)
-    // Refused once, then accepted on the retry: a normal success.
-    refuser.refuseModeChange = 0xE0
-    let retried = try? performModeChange(dev: fdev, bsdNames: [], payload: mirror)
-    check("mode change: accepted on the retry after a refusal", retried == .accepted && (try? fetchAll(fdev))?.0.currentMode == 2)
+    // Refused while responsive: re-read sees the old mode and throws with the current state (never resends).
+    refuser.faults[0xB0] = [.refuse(0xE0)]
+    var refusedAliveErr: String?
+    do {
+        _ = try performModeChange(dev: fdev, bsdNames: [], payload: mirror, expecting: expectMirror)
+    } catch { refusedAliveErr = "\(error)" }
+    check("mode change: refused while alive throws with current state and does not resend",
+          refusedAliveErr?.contains("0xE0") == true && refusedAliveErr?.contains("Performance - RAID 0") == true
+          && refuser.receivedOpcodes.filter { $0 == 0xB0 }.count == 2
+          && refuser.executedOpcodes.filter { $0 == 0xB0 }.count == 0
+          && (try? fetchAll(fdev))?.0.currentMode == 1)
+    // Explicit second call after refusal succeeds.
+    let retried = try? performModeChange(dev: fdev, bsdNames: [], payload: mirror, expecting: expectMirror)
+    check("mode change: explicit retry after refusal succeeds", retried == .accepted && (try? fetchAll(fdev))?.0.currentMode == 2)
 
-    // A rebuild the controller never acknowledges (status 0xF2) must not be reported as started.
+    // P1: 'in process' (0x10) never settles -> B0 is sent once, and performModeChange accepts via re-read.
+    do {
+        let p1 = ControllerSimulator()
+        let p1Dev = Device(simulator: p1)
+        p1Dev.ackTimeout = 0.08
+        p1.faults[0xB0] = [.busy(1_000_000)]
+        let p1Out = try? performModeChange(dev: p1Dev, bsdNames: [], payload: mirror, expecting: expectMirror)
+        check("P1: in-process never settles -> B0 executed once, accepted from re-read",
+              p1Out == .accepted
+              && p1.receivedOpcodes.filter { $0 == 0xB0 }.count == 1
+              && p1.executedOpcodes.filter { $0 == 0xB0 }.count == 1
+              && Capabilities(raw: p1.caps).currentMode == 2 && Capabilities(raw: p1.caps).raidSetName == "MIRROR")
+        let p1Direct = ControllerSimulator()
+        let p1DirectDev = Device(simulator: p1Direct)
+        p1DirectDev.ackTimeout = 0.08
+        p1Direct.faults[0xB0] = [.busy(1_000_000)]
+        let res = try? p1DirectDev.execute(.modeChange(payload: mirror))
+        check("P1: direct execute sends B0 once and returns .inProcess",
+              res?.ack == .inProcess && res?.ok == false
+              && p1Direct.receivedOpcodes.filter { $0 == 0xB0 }.count == 1
+              && p1Direct.executedOpcodes.filter { $0 == 0xB0 }.count == 1)
+    }
+
+    // P2c: refused attempt, then slow (stale) reply -> B0 never auto-retries; slow reply is decided by re-read.
+    do {
+        let p2 = ControllerSimulator()
+        let p2Dev = Device(simulator: p2)
+        p2Dev.ackTimeout = 0.1
+        p2.faults[0xB0] = [.refuse(0xE0), .stale(400)]
+        var p2Err: String?
+        do { _ = try performModeChange(dev: p2Dev, bsdNames: [], payload: mirror, expecting: expectMirror) }
+        catch { p2Err = "\(error)" }
+        check("P2c: refused B0 is not retried into the queued stale fault and throws current state",
+              p2Err?.contains("0xE0") == true && p2Err?.contains("Performance - RAID 0") == true
+              && p2.receivedOpcodes.filter { $0 == 0xB0 }.count == 1
+              && p2.executedOpcodes.filter { $0 == 0xB0 }.count == 0
+              && p2.faults[0xB0] == [.stale(400)])
+        let p2Retry = try? performModeChange(dev: p2Dev, bsdNames: [], payload: mirror, expecting: expectMirror)
+        check("P2c: slow reply on explicit retry executes B0 once and accepts from re-read",
+              p2Retry == .accepted
+              && p2.receivedOpcodes.filter { $0 == 0xB0 }.count == 2
+              && p2.executedOpcodes.filter { $0 == 0xB0 }.count == 1
+              && Capabilities(raw: p2.caps).currentMode == 2 && Capabilities(raw: p2.caps).raidSetName == "MIRROR")
+        // Stale refusal echo left in the ack sector: direct execute still sends B0 only once.
+        let p2Stale = ControllerSimulator()
+        let p2StaleDev = Device(simulator: p2Stale)
+        p2Stale.faults[0xB0] = [.refuse(0xE0), .stale(400)]
+        let first = try? p2StaleDev.execute(.modeChange(payload: mirror))
+        let second = try? p2StaleDev.execute(.modeChange(payload: mirror))
+        check("P2c: stale 0xE0 echo on direct execute still runs B0 at most once",
+              first?.ack == .refused(0xE0) && second?.ack == .refused(0xE0)
+              && p2Stale.receivedOpcodes.filter { $0 == 0xB0 }.count == 2
+              && p2Stale.executedOpcodes.filter { $0 == 0xB0 }.count == 1)
+    }
+
+    // A rebuild whose reply is dropped and controller stops answering returns .noAck; when still
+    // answering unchanged, it is still no acknowledgement: only a refusal proves nothing happened.
     let quiet = ControllerSimulator()
-    quiet.dropModeChangeReply = true
+    quiet.faults[0xB0] = [.drop]
+    quiet.faults[0x11] = [.drop]
     let qdev = Device(simulator: quiet)
     qdev.ackTimeout = 0.05   // the real mode-change wait is 8 s; the status is what matters
     let beforeCaps = quiet.caps
     let qDisks = DiskStatus(raw: quiet.disks)
     var qOutcome: ModeChangeOutcome?
     var qError: String?
-    do { qOutcome = try performModeChange(dev: qdev, bsdNames: [], payload: rebuildPayload(source: 0, name: "G-RAID", disks: qDisks)) }
-    catch { qError = "\(error)" }
+    do {
+        qOutcome = try performModeChange(dev: qdev, bsdNames: [],
+                                         payload: rebuildPayload(source: 0, name: "G-RAID", disks: qDisks),
+                                         expecting: .rebuild(targetBay: 1))
+    } catch { qError = "\(error)" }
     let quietReport = rebuildReport(source: 0, outcome: qOutcome ?? .accepted)
-    check("rebuild: status 0xF2 is no acknowledgement", qOutcome == .noAck && qError == nil)
+    check("rebuild: dropped reply with silent controller is no acknowledgement", qOutcome == .noAck && qError == nil)
     check("rebuild: a timeout does not change the array", quiet.caps == beforeCaps)
     check("rebuild: no acknowledgement is not reported as started", qOutcome == .noAck && !quietReport.started && quietReport.title != "Rebuild started")
+    quiet.faults[0xB0] = [.drop]
+    var qAliveErr: String?
+    do {
+        _ = try performModeChange(dev: qdev, bsdNames: [],
+                                  payload: rebuildPayload(source: 0, name: "G-RAID", disks: qDisks),
+                                  expecting: .rebuild(targetBay: 1))
+    } catch { qAliveErr = "\(error)" }
+    check("rebuild: dropped reply verified unchanged is no acknowledgement, not a failure",
+          qAliveErr == nil && quiet.executedOpcodes.filter { $0 == 0xB0 }.count == 0)
     let startedReport = rebuildReport(source: 0, outcome: .accepted)
     check("rebuild: an accepted rebuild is reported as started", startedReport.started && startedReport.title == "Rebuild started")
+
+    // Simulator rebuild modeling (payload flag 0x81): volume becomes Rebuilding (2), target bay becomes Rebuilding (1).
+    do {
+        func degradedRAID1Sim() -> ControllerSimulator {
+            let s = ControllerSimulator()
+            s.caps[36] = 2; s.raid[0] = 2; s.raid[4] = 1; s.raid[5] = 2; s.disks[0] = 2
+            s.disks[4 + 76] = 4   // Bay 2 Blank
+            let blocks = arrayBlocks(.raid1, members: DiskStatus(raw: s.disks).presentPorts.map(\.totalBlocks))
+            for i in 0..<8 { s.raid[12 + i] = UInt8((blocks >> (56 - 8 * UInt64(i))) & 0xFF) }
+            return s
+        }
+        let rsim = degradedRAID1Sim()
+        let rdev = Device(simulator: rsim)
+        let (rc, rr, rd) = try! fetchAll(rdev)
+        check("simulator rebuild: degraded RAID 1 passes rebuildProblem", rebuildProblem(caps: rc, raid: rr, disks: rd, source: 0) == nil)
+        let rout = try? performModeChange(dev: rdev, bsdNames: [],
+                                          payload: rebuildPayload(source: 0, name: rc.raidSetName, disks: rd),
+                                          expecting: .rebuild(targetBay: 1))
+        let (_, rr2, rd2) = try! fetchAll(rdev)
+        let st2 = rd2.presentPorts.map(\.state)
+        check("simulator rebuild: ends Rebuilding with target bay receiving copy",
+              rout == .accepted && rr2.volume(0).state == .rebuilding && st2 == [.online, .rebuilding]
+              && computeReplaceStep(mode: 2, volume: rr2.volume(0).state, bays: st2.map { Optional($0) }) == .copying(bay: 1))
+        // Rebuild whose ack stays in-process (P1 for rebuild): B0 sent once, accepted from re-read.
+        let rbusy = degradedRAID1Sim()
+        let rbusyDev = Device(simulator: rbusy)
+        rbusyDev.ackTimeout = 0.08
+        rbusy.faults[0xB0] = [.busy(1_000_000)]
+        let rbusyOut = try? performModeChange(dev: rbusyDev, bsdNames: [],
+                                              payload: rebuildPayload(source: 0, name: rc.raidSetName, disks: rd),
+                                              expecting: .rebuild(targetBay: 1))
+        check("simulator rebuild: in-process never settles -> B0 executed once, accepted from re-read",
+              rbusyOut == .accepted
+              && rbusy.receivedOpcodes.filter { $0 == 0xB0 }.count == 1
+              && rbusy.executedOpcodes.filter { $0 == 0xB0 }.count == 1
+              && RaidStatus(raw: rbusy.raid).volume(0).status == 2)
+        // Refused rebuild: re-read sees Degraded/Blank and throws with current state.
+        let rref = degradedRAID1Sim()
+        let rrefDev = Device(simulator: rref)
+        rref.faults[0xB0] = [.refuse(0xE0)]
+        var rrefErr: String?
+        do {
+            _ = try performModeChange(dev: rrefDev, bsdNames: [],
+                                      payload: rebuildPayload(source: 0, name: rc.raidSetName, disks: rd),
+                                      expecting: .rebuild(targetBay: 1))
+        } catch { rrefErr = "\(error)" }
+        check("simulator rebuild: refused throws with current state and does not resend",
+              rrefErr?.contains("0xE0") == true && rrefErr?.contains("Degraded") == true
+              && rref.receivedOpcodes.filter { $0 == 0xB0 }.count == 1
+              && rref.executedOpcodes.filter { $0 == 0xB0 }.count == 0)
+    }
     var tb3caps = ControllerSimulator.capturedCaps
     tb3caps.replaceSubrange(8..<10, with: [0x16, 0x05])
     check("model registry picks TB3 for firmware 16…", DeviceModel.identify(Capabilities(raw: tb3caps)) == .graidTB3)
@@ -206,27 +353,27 @@ func selfTest() -> Bool {
     let ind = unitNames([(id: "68ca4ea78d27834a", arrayName: "", product: "G-RAID with Thunderbolt"),
                          (id: "1122334455667788", arrayName: "Backup", product: "G-RAID with Thunderbolt")])
     check("names: Individual mode uses the product name", ind["68ca4ea78d27834a"] == "G-RAID with Thunderbolt" && ind["1122334455667788"] == "Backup")
-    check("replace: a returning drive is being checked", computeReplaceStep(mode: 2, volumeStatus: 1, bays: [6, 0]) == .checking(bay: 0))
-    check("replace: a set-aside drive needs a manual rebuild", computeReplaceStep(mode: 2, volumeStatus: 1, bays: [0, 4]) == .needsRebuild(bay: 1))
+    check("replace: a returning drive is being checked", computeReplaceStep(mode: 2, volume: .degraded, bays: [.rejected, .online]) == .checking(bay: 0))
+    check("replace: a set-aside drive needs a manual rebuild", computeReplaceStep(mode: 2, volume: .degraded, bays: [.online, .blank]) == .needsRebuild(bay: 1))
     check("names: Blank is shown as Not in use", diskStatusDisplay(4) == "Not in use" && diskStatusText(4) == "Blank")
     do {
         var d = ControllerSimulator.capturedDisks
         d[4] = 0; d[4 + 76] = 4          // bay 1 Online, bay 2 Blank
         let ds = DiskStatus(raw: d)
-        let active = soleActiveMember(mode: 2, volumeStatus: 1, disks: ds)
+        let active = soleActiveMember(mode: 2, volume: .degraded, disks: ds)
         let serials = ds.presentPorts.map(\.serial)
         check("swap: the sole Online member is found", active?.bay == 0 && active?.serial == serials[0])
         check("swap: running on another drive while the old one is set aside", isMemberSwap(previousSerial: serials[1], now: active, disks: ds))
         check("swap: same drive is no swap", !isMemberSwap(previousSerial: serials[0], now: active, disks: ds))
-        check("swap: no sole member while both are Online", soleActiveMember(mode: 2, volumeStatus: 0, disks: DiskStatus(raw: ControllerSimulator.capturedDisks)) == nil)
+        check("swap: no sole member while both are Online", soleActiveMember(mode: 2, volume: .online, disks: DiskStatus(raw: ControllerSimulator.capturedDisks)) == nil)
     }
-    check("replace: missing copy asks for a drive", computeReplaceStep(mode: 2, volumeStatus: 1, bays: [0, nil]) == .insert(bay: 1))
-    check("replace: failed drive must come out first", computeReplaceStep(mode: 2, volumeStatus: 1, bays: [8, 0]) == .remove(bay: 0))
-    check("replace: a foreign drive waits for the copy", computeReplaceStep(mode: 2, volumeStatus: 1, bays: [0, 5]) == .waiting(bay: 1))
-    check("replace: copying names the receiving bay", computeReplaceStep(mode: 2, volumeStatus: 2, bays: [0, 1]) == .copying(bay: 1))
-    check("replace: paused and failed", computeReplaceStep(mode: 2, volumeStatus: 8, bays: [0, 0x11]) == .paused(bay: 1) && computeReplaceStep(mode: 2, volumeStatus: 3, bays: [0, 0]) == .failed(bay: nil))
-    check("replace: nothing to do when online", computeReplaceStep(mode: 2, volumeStatus: 0, bays: [0, 0]) == nil)
-    check("replace: no guide when no copy survives", computeReplaceStep(mode: 2, volumeStatus: 0x11, bays: [8, nil]) == nil)
+    check("replace: missing copy asks for a drive", computeReplaceStep(mode: 2, volume: .degraded, bays: [.online, nil]) == .insert(bay: 1))
+    check("replace: failed drive must come out first", computeReplaceStep(mode: 2, volume: .degraded, bays: [.failed, .online]) == .remove(bay: 0))
+    check("replace: a foreign drive waits for the copy", computeReplaceStep(mode: 2, volume: .degraded, bays: [.online, .idMismatch]) == .waiting(bay: 1))
+    check("replace: copying names the receiving bay", computeReplaceStep(mode: 2, volume: .rebuilding, bays: [.online, .rebuilding]) == .copying(bay: 1))
+    check("replace: paused and failed", computeReplaceStep(mode: 2, volume: .rebuildingPaused, bays: [.online, .rebuildingPaused]) == .paused(bay: 1) && computeReplaceStep(mode: 2, volume: .rebuildFailed, bays: [.online, .online]) == .failed(bay: nil))
+    check("replace: nothing to do when online", computeReplaceStep(mode: 2, volume: .online, bays: [.online, .online]) == nil)
+    check("replace: no guide when no copy survives", computeReplaceStep(mode: 2, volume: .broken, bays: [.failed, nil]) == nil)
     // --- RAM reads (GetRegister) ---
     let gr = Command.getRegister(address: 0x060B)
     check("getRegister packet", gr.control == [0x00, 0x04, 0x00, 0x00] && gr.command == [0x50, 0xCF, 0x06, 0x0B] && gr.replyLength == 1)
@@ -240,10 +387,63 @@ func selfTest() -> Bool {
     check("readRAM: watch list is RAM only", raid1WatchFields.allSatisfy { $0.addresses.allSatisfy { $0 < ramLimit } })
 
     // --- Rebuild position (live bytes from 2026-11-08) ---
-    let pos = decodeRebuildPosition([0x02, 0x8f, 0xcb, 0x00, 0, 0, 0, 0, 0xd1, 0xbf, 0x00, 0x00, 0, 0, 0, 0x01])
+    let liveRebuildBytes: [UInt8] = [0x02, 0x8f, 0xcb, 0x00, 0, 0, 0, 0, 0xd1, 0xbf, 0x00, 0x00, 0, 0, 0, 0x01]
+    let pos = decodeRebuildPosition(liveRebuildBytes)
     check("rebuild position: live bytes decode", pos?.position == 42_978_048 && pos?.end == 7_813_922_816)
     check("rebuild position: fraction", abs((pos?.fraction ?? 0) - 0.0055) < 0.0001)
     check("rebuild position: garbage rejected", decodeRebuildPosition([UInt8](repeating: 0xFF, count: 8) + [0, 0, 0, 1, 0, 0, 0, 0]) == nil)
+    do {
+        // Simulator test: readRebuildPosition reads twice (32 GetRegister calls) and accepts agreement.
+        let posSim = ControllerSimulator()
+        for (i, addr) in rebuildPositionAddresses.enumerated() { posSim.xdata[Int(addr)] = liveRebuildBytes[i] }
+        let posDev = Device(simulator: posSim)
+        let tb2Caps = Capabilities(raw: posSim.caps)
+        let readPos = readRebuildPosition(dev: posDev, caps: tb2Caps)
+        check("rebuild position: simulator reads twice and accepts agreeing value",
+              readPos == RebuildPosition(position: 42_978_048, end: 7_813_922_816)
+              && posSim.executedOpcodes.filter { $0 == 0x50 }.count == 32)
+        // Transport failure stops without retrying more passes.
+        posSim.faults[0x50] = [.refuse(0xE0), .refuse(0xE0), .refuse(0xE0)]
+        let beforeErr = posSim.receivedOpcodes.filter { $0 == 0x50 }.count
+        let errPos = readRebuildPosition(dev: posDev, caps: tb2Caps)
+        check("rebuild position: transport error aborts immediately",
+              errPos == nil && posSim.receivedOpcodes.filter { $0 == 0x50 }.count == beforeErr + 3)
+        // Non-TB2 firmware skips RAM reads.
+        var nonTB2 = posSim.caps; nonTB2.replaceSubrange(8..<10, with: [0x16, 0x05])
+        let beforeSkip = posSim.receivedOpcodes.filter { $0 == 0x50 }.count
+        check("rebuild position: non-TB2 firmware returns nil without reading RAM",
+              readRebuildPosition(dev: posDev, caps: Capabilities(raw: nonTB2)) == nil
+              && posSim.receivedOpcodes.filter { $0 == 0x50 }.count == beforeSkip)
+
+        // Pure-function agreement tests (L3: torn carry jump rejected, bounded retries).
+        let end: UInt64 = 7_813_922_816
+        let torn = RebuildPosition(position: 0, end: end)
+        let good = RebuildPosition(position: 0x0100_0000, end: end)
+        func runSeq(_ values: [RebuildPosition?], maxRetries: Int = 4) -> (RebuildPosition?, Int) {
+            var i = 0
+            let res = readConsistentRebuildPosition(maxRetries: maxRetries) {
+                defer { i += 1 }
+                return i < values.count ? values[i] : nil
+            }
+            return (res, i)
+        }
+        let eq = runSeq([good, good, torn])
+        check("rebuild position: two agreeing reads return immediately", eq.0 == good && eq.1 == 2)
+        let afterTorn = runSeq([torn, good, good])
+        check("rebuild position: torn carry jump rejected, next agreeing pair accepted", afterTorn.0 == good && afterTorn.1 == 3)
+        let afterNil = runSeq([nil, good, good])
+        check("rebuild position: invalid read followed by agreeing pair accepted", afterNil.0 == good && afterNil.1 == 3)
+        let moving = runSeq((1...6).map { RebuildPosition(position: UInt64($0 * 1000), end: end) }, maxRetries: 4)
+        check("rebuild position: always-changing reads return nil after bounded retries", moving.0 == nil && moving.1 == 5)
+        let nils = runSeq([nil, nil, nil, nil, nil], maxRetries: 4)
+        check("rebuild position: consecutive nil reads never count as agreement", nils.0 == nil && nils.1 == 5)
+        var throwCount = 0
+        let threw = readConsistentRebuildPosition(maxRetries: 4) {
+            throwCount += 1
+            throw ToolError("io")
+        }
+        check("rebuild position: throwing read stops on first failure", threw == nil && throwCount == 1)
+    }
     let t0 = Date(timeIntervalSince1970: 0)
     let left = rebuildTimeLeft(first: (t0, 0), now: (t0.addingTimeInterval(600), 600 * 270_000), end: 7_813_922_816)
     check("rebuild time left: ~7.9 h at 138 MB/s", left.map { abs($0 / 3600 - 7.87) < 0.05 } ?? false)
@@ -277,7 +477,7 @@ func selfTest() -> Bool {
     check("rebuild payload: source bay 2 onto bay 1", rp[0x1C] == 1 && rp[0x1D] == 0 && Array(rp[0x1E...0x20]) == [2, 5, 5])
     check("rebuild payload: rest as a mode change", Array(rp[0x0C..<0x14]) == [UInt8](repeating: 0, count: 8)
           && Array(rp[0x14..<0x1C]) == [UInt8](repeating: 0xFF, count: 8) && String(decoding: rp[0x5C..<0x62], as: UTF8.self) == "G-RAID")
-    check("replace: not for RAID 0", computeReplaceStep(mode: 1, volumeStatus: 0x11, bays: [0, nil]) == nil)
+    check("replace: not for RAID 0", computeReplaceStep(mode: 1, volume: .broken, bays: [.online, nil]) == nil)
     check("replace: minimum size covers the reserve", arrayBlocks(.raid1, members: [replacementMinBlocks(volumeBlocks: 7_813_922_816)]) == 7_813_922_816)
     check("replace: 4 TB mirror takes about 8 hours", abs(rebuildEstimate(volumeBytes: 4.0e12) - 8 * 3600) < 1)
     check("capacity: same-model disks a few sectors apart aren't mismatched", !disksMismatched([4_000_787_030_016, 4_000_785_104_896]))
@@ -334,13 +534,202 @@ func selfTest() -> Bool {
           volumeJobs(mode: .individual, name: "D", format: .apfs, disks: ["disk10", "disk2"]).map(\.disk) == ["disk2", "disk10"])
     check("spare: accepted for RAID 1", modeChangeProblem(mode: .raid1, name: "G-RAID", disks: diskStatus([0, 9])) == nil)
     check("spare: refused for Individual", modeChangeProblem(mode: .individual, name: "", disks: diskStatus([0, 9])) != nil)
-    check("raid1 status: Online with a Missing member reads Degraded", effectiveVolumeStatus(mode: 2, volumeStatus: 0, portStatuses: [0, 3]) == 1)
-    check("raid1 status: no surviving member reads Broken", effectiveVolumeStatus(mode: 2, volumeStatus: 0, portStatuses: [3, 3]) == 0x11)
-    check("raid1 status: healthy stays Online", effectiveVolumeStatus(mode: 2, volumeStatus: 0, portStatuses: [0, 0]) == 0)
-    check("raid1 status: Online with a Failed member reads Degraded", effectiveVolumeStatus(mode: 2, volumeStatus: 0, portStatuses: [0, 8]) == 1)
-    check("raid1 status: failing-but-readable copy keeps it Degraded, not Broken", effectiveVolumeStatus(mode: 2, volumeStatus: 0, portStatuses: [7, 8]) == 1)
-    check("raid1 status: predictive failure alone stays Online", effectiveVolumeStatus(mode: 2, volumeStatus: 0, portStatuses: [7, 0]) == 0)
-    check("raid0 status: untouched", effectiveVolumeStatus(mode: 1, volumeStatus: 0, portStatuses: [0, 3]) == 0)
+    check("raid1 status: Online with a Missing member reads Degraded", UnitStatus.effectiveVolume(mode: 2, raw: .online, ports: [.online, .missing]) == .degraded)
+    check("raid1 status: no surviving member reads Broken", UnitStatus.effectiveVolume(mode: 2, raw: .online, ports: [.missing, .missing]) == .broken)
+    check("raid1 status: healthy stays Online", UnitStatus.effectiveVolume(mode: 2, raw: .online, ports: [.online, .online]) == .online)
+    check("raid1 status: Online with a Failed member reads Degraded", UnitStatus.effectiveVolume(mode: 2, raw: .online, ports: [.online, .failed]) == .degraded)
+    check("raid1 status: failing-but-readable copy keeps it Degraded, not Broken", UnitStatus.effectiveVolume(mode: 2, raw: .online, ports: [.predictiveFailure, .failed]) == .degraded)
+    check("raid1 status: predictive failure alone stays Online", UnitStatus.effectiveVolume(mode: 2, raw: .online, ports: [.predictiveFailure, .online]) == .online)
+    check("raid0 status: untouched", UnitStatus.effectiveVolume(mode: 1, raw: .online, ports: [.online, .missing]) == .online)
+
+    // --- Typed status table equivalence across all 256 byte values (0x00...0xFF) ---
+    do {
+        let allBytes = (UInt8(0)...UInt8(255))
+        // Reference literal sets copied from the pre-table code (SM4).
+        let refVolBusy: Set<UInt8> = [2, 5, 6, 8, 9]
+        let refVolActive: Set<UInt8> = [2, 5, 6]
+        let refVolRebuilding: Set<UInt8> = [2, 8]
+        let refVolFailed: Set<UInt8> = [3, 4, 7, 0x11]
+        let refBadArray: Set<UInt8> = [1, 3, 4, 7, 0x11]
+        let refVolKnown: [UInt8: String] = [
+            0: "Online", 1: "Degraded", 2: "Rebuilding", 3: "Rebuild Failed", 4: "Data Lost",
+            5: "Migrating", 6: "Verifying", 7: "Verify Failed", 8: "Rebuilding Paused",
+            9: "Verifying Paused", 0x10: "Not Configured", 0x11: "Broken",
+        ]
+
+        let refDiskHoldsCopy: Set<UInt8> = [0, 7, 0xB, 0xC, 0x1B]
+        let refDiskLostCopy: Set<UInt8> = [3, 5, 6, 8]
+        let refDiskReceiving: Set<UInt8> = [1, 0x11]
+        let refDiskNeedsManual: Set<UInt8> = [4, 9, 0xA]
+        let refDiskRebuildTarget: Set<UInt8> = [4, 5, 6, 9, 0xA]
+        let refDiskSwapCandidate: Set<UInt8> = [4, 6, 0xA]
+        let refDiskCountsOnline: Set<UInt8> = [0, 7, 9, 0xB, 0xC, 0x1B]
+        let refModeIndividual: Set<UInt8> = [0, 1, 4]
+        let refModeRAID: Set<UInt8> = [0, 1, 4, 9]
+        let refBadDisk: Set<UInt8> = [3, 5, 6, 7, 8]
+        let refDiskGreen: Set<UInt8> = [0, 9]
+        let refDiskOrange: Set<UInt8> = [1, 4, 6, 7, 0xA, 0xB, 0xC, 0x11, 0x1B]
+        let refDiskKnown: [UInt8: String] = [
+            0: "Online", 1: "Rebuilding", 2: "Empty", 3: "Missing", 4: "Blank",
+            5: "ID Mismatch", 6: "Rejected", 7: "Predictive Failure", 8: "Failed",
+            9: "Spare", 0xA: "Not Participating", 0xB: "Verifying", 0xC: "Migrating",
+            0x11: "Rebuilding Paused", 0x1B: "Verifying Paused",
+        ]
+
+        check("VolumeState: raw round-trip and text for 0x00...0xFF", allBytes.allSatisfy { b in
+            let s = VolumeState(raw: b)
+            let expectedText = refVolKnown[b] ?? "Unknown (\(hex(b)))"
+            let unknownMatches: Bool = {
+                if refVolKnown[b] != nil { return true }
+                if case .unknown(let raw) = s { return raw == b }
+                return false
+            }()
+            return s.rawValue == b && s.text == expectedText && volumeStatusText(b) == expectedText && unknownMatches
+        })
+        check("VolumeState: isBusy matches [2, 5, 6, 8, 9]", allBytes.allSatisfy {
+            VolumeState(raw: $0).isBusy == refVolBusy.contains($0)
+        })
+        check("VolumeState: isActive matches [2, 5, 6]", allBytes.allSatisfy {
+            VolumeState(raw: $0).isActive == refVolActive.contains($0)
+        })
+        check("VolumeState: isRebuilding matches [2, 8]", allBytes.allSatisfy {
+            VolumeState(raw: $0).isRebuilding == refVolRebuilding.contains($0)
+        })
+        check("VolumeState: isFailed matches [3, 4, 7, 0x11]", allBytes.allSatisfy {
+            VolumeState(raw: $0).isFailed == refVolFailed.contains($0)
+        })
+        check("VolumeState: eventSeverity matches badArray [1, 3, 4, 7, 0x11]", allBytes.allSatisfy { b in
+            let expected: EventSeverity = b == 0 ? .info : (refBadArray.contains(b) ? .critical : .warning)
+            return VolumeState(raw: b).eventSeverity == expected
+        })
+
+        check("DiskState: raw round-trip, text and displayText for 0x00...0xFF", allBytes.allSatisfy { b in
+            let s = DiskState(raw: b)
+            let expectedText = refDiskKnown[b] ?? "Unknown (\(hex(b)))"
+            let expectedDisplay = b == 4 ? "Not in use" : b == 6 ? "Checking" : expectedText
+            let unknownMatches: Bool = {
+                if refDiskKnown[b] != nil { return true }
+                if case .unknown(let raw) = s { return raw == b }
+                return false
+            }()
+            return s.rawValue == b && s.text == expectedText && diskStatusText(b) == expectedText
+                && s.displayText == expectedDisplay && diskStatusDisplay(b) == expectedDisplay
+                && (s.explanation(degradedRAID1: false) != nil) == (b == 4 || b == 6)
+                && (s.explanation(degradedRAID1: true) != nil) == (b == 4 || b == 6)
+                && s.explanation(degradedRAID1: true) == diskStatusExplanation(b, degradedRAID1: true)
+                && unknownMatches
+        })
+        check("DiskState: holdsCopy matches [0, 7, 0xB, 0xC, 0x1B]", allBytes.allSatisfy {
+            DiskState(raw: $0).holdsCopy == refDiskHoldsCopy.contains($0)
+        })
+        check("DiskState: lostCopy matches [3, 5, 6, 8]", allBytes.allSatisfy {
+            DiskState(raw: $0).lostCopy == refDiskLostCopy.contains($0)
+        })
+        check("DiskState: receivingCopy matches [1, 0x11]", allBytes.allSatisfy {
+            DiskState(raw: $0).receivingCopy == refDiskReceiving.contains($0)
+        })
+        check("DiskState: needsManualRebuild matches [4, 9, 0xA]", allBytes.allSatisfy {
+            DiskState(raw: $0).needsManualRebuild == refDiskNeedsManual.contains($0)
+        })
+        check("DiskState: rebuildTarget matches [4, 5, 6, 9, 0xA]", allBytes.allSatisfy {
+            DiskState(raw: $0).rebuildTarget == refDiskRebuildTarget.contains($0)
+        })
+        check("DiskState: memberSwapCandidate matches [4, 6, 0xA]", allBytes.allSatisfy {
+            DiskState(raw: $0).memberSwapCandidate == refDiskSwapCandidate.contains($0)
+        })
+        check("DiskState: countsAsOnline matches [0, 7, 9, 0xB, 0xC, 0x1B]", allBytes.allSatisfy {
+            DiskState(raw: $0).countsAsOnline == refDiskCountsOnline.contains($0)
+        })
+        check("DiskState: modeChangeAllowed matches [0, 1, 4] / [0, 1, 4, 9]", allBytes.allSatisfy { b in
+            let s = DiskState(raw: b)
+            return s.modeChangeAllowed(for: .individual) == refModeIndividual.contains(b)
+                && s.modeChangeAllowed(for: .raid0) == refModeRAID.contains(b)
+                && s.modeChangeAllowed(for: .raid1) == refModeRAID.contains(b)
+        })
+        check("DiskState: eventSeverity matches badDisk [3, 5, 6, 7, 8]", allBytes.allSatisfy { b in
+            let expected: EventSeverity = refBadDisk.contains(b) ? .critical : (b == 0 || b == 9 ? .info : .warning)
+            return DiskState(raw: b).eventSeverity == expected
+        })
+        check("DiskState: tone matches diskStatusColor partition", allBytes.allSatisfy { b in
+            let expected: DiskState.Tone = refDiskGreen.contains(b) ? .ok : (refDiskOrange.contains(b) ? .warning : .problem)
+            return DiskState(raw: b).tone == expected
+        })
+    }
+
+    // --- One parsed unit status: M3 (P6), M4 (P4), L2 (P5) ---
+    do {
+        func makeUnitStatus(mode: UInt8 = 2, rawVol: UInt8 = 0, ports: [UInt8]) -> UnitStatus {
+            var c = ControllerSimulator.capturedCaps; c[36] = mode
+            var r = ControllerSimulator.capturedRaid; r[0] = mode; r[4] = rawVol
+            let blocks: UInt64 = 7_813_922_816
+            for i in 0..<8 { r[4 + 8 + i] = UInt8((blocks >> (56 - 8 * UInt64(i))) & 0xFF) }
+            var d = ControllerSimulator.capturedDisks
+            for (i, s) in ports.enumerated() { d[4 + i * 76] = s }
+            return UnitStatus(caps: Capabilities(raw: c), raid: RaidStatus(raw: r), disks: DiskStatus(raw: d))
+        }
+        func evs(_ a: UnitStatus, _ b: UnitStatus) -> [GRAIDEvent] {
+            diffSnapshots(old: ["u": UnitSnapshot(id: "u", name: "G-RAID", status: a)],
+                          new: ["u": UnitSnapshot(id: "u", name: "G-RAID", status: b)],
+                          confirmedGone: [])
+        }
+
+        // M4 (P4): event diffing uses effective volume status even when controller still reports Online.
+        let p4Online = makeUnitStatus(rawVol: 0, ports: [0, 0])
+        let p4OneMissing = makeUnitStatus(rawVol: 0, ports: [0, 3])
+        let p4BothMissing = makeUnitStatus(rawVol: 0, ports: [3, 3])
+        let m4Degraded = evs(p4Online, p4OneMissing)
+        let m4Broken = evs(p4OneMissing, p4BothMissing)
+        check("M4 (P4): [0,0] -> [0,3] with raw Online logs Array degraded and Disk 2 missing",
+              p4OneMissing.volume == .degraded
+              && m4Degraded.contains { $0.category == .array && $0.severity == .critical && $0.title == "Array degraded" && $0.detail == "Online → Degraded" }
+              && m4Degraded.contains { $0.category == .disk && $0.severity == .critical && $0.title == "Disk 2 missing" })
+        check("M4 (P4): [0,3] -> [3,3] with raw Online logs Array broken and Disk 1 missing",
+              p4BothMissing.volume == .broken
+              && m4Broken.contains { $0.category == .array && $0.severity == .critical && $0.title == "Array broken" && $0.detail == "Degraded → Broken" }
+              && m4Broken.contains { $0.category == .disk && $0.severity == .critical && $0.title == "Disk 1 missing" })
+
+        // L2 (P5): rebuild-state transitions in the event log.
+        let p5Resumed = evs(makeUnitStatus(rawVol: 8, ports: [0, 0x11]), makeUnitStatus(rawVol: 2, ports: [0, 1]))
+        let p5PausedDone = evs(makeUnitStatus(rawVol: 8, ports: [0, 0x11]), makeUnitStatus(rawVol: 0, ports: [0, 0]))
+        let p5Started = evs(makeUnitStatus(rawVol: 1, ports: [0, 4]), makeUnitStatus(rawVol: 2, ports: [0, 1]))
+        let p5Done = evs(makeUnitStatus(rawVol: 2, ports: [0, 1]), makeUnitStatus(rawVol: 0, ports: [0, 0]))
+        let p5Degraded = evs(makeUnitStatus(rawVol: 2, ports: [0, 1]), makeUnitStatus(rawVol: 1, ports: [0, 3]))
+        check("L2 (P5): Paused -> Rebuilding logs Rebuild resumed",
+              p5Resumed.contains { $0.category == .array && $0.severity == .warning && $0.title == "Rebuild resumed" && $0.detail == "Rebuilding Paused → Rebuilding" })
+        check("L2 (P5): Paused -> Online logs Rebuild finished",
+              p5PausedDone.contains { $0.category == .array && $0.severity == .info && $0.title == "Rebuild finished" && $0.detail == "The array is online again." })
+        check("L2 (P5): Degraded -> Rebuilding logs Rebuild started",
+              p5Started.contains { $0.category == .array && $0.severity == .warning && $0.title == "Rebuild started" && $0.detail == "Degraded → Rebuilding" })
+        check("L2 (P5): Rebuilding -> Online logs Rebuild finished",
+              p5Done.contains { $0.category == .array && $0.severity == .info && $0.title == "Rebuild finished" })
+        check("L2 (P5): Rebuilding -> Degraded logs Array degraded",
+              p5Degraded.contains { $0.category == .array && $0.severity == .critical && $0.title == "Array degraded" && $0.detail == "Rebuilding → Degraded" })
+
+        // M3 (P6): replace guide and rebuildProblem both read UnitStatus.volume (effective).
+        let p6Mismatch = makeUnitStatus(rawVol: 0, ports: [0, 5])
+        let p6Rejected = makeUnitStatus(rawVol: 0, ports: [0, 6])
+        let p6Failed = makeUnitStatus(rawVol: 0, ports: [0, 8])
+        let p6Broken = makeUnitStatus(rawVol: 0, ports: [3, 3])
+        check("M3 (P6): [Online, ID Mismatch] with raw Online -> guide waiting and rebuildProblem allows manual fallback",
+              p6Mismatch.volume == .degraded
+              && p6Mismatch.replaceStep == .waiting(bay: 1)
+              && rebuildProblem(p6Mismatch, source: 0) == nil)
+        check("M3 (P6): [Online, Rejected] with raw Online -> guide checking and rebuildProblem allows manual fallback",
+              p6Rejected.volume == .degraded
+              && p6Rejected.replaceStep == .checking(bay: 1)
+              && rebuildProblem(p6Rejected, source: 0) == nil)
+        let failedProblem = rebuildProblem(p6Failed, source: 0)
+        check("M3 (P6): [Online, Failed] with raw Online -> guide remove and rebuildProblem refuses for Failed bay, not Online array",
+              p6Failed.volume == .degraded
+              && p6Failed.replaceStep == .remove(bay: 1)
+              && failedProblem?.contains("Bay 2 is Failed") == true
+              && failedProblem?.contains("Online") == false)
+        let brokenProblem = rebuildProblem(p6Broken, source: 0)
+        check("M3 (P6): [Missing, Missing] with raw Online -> Broken, no guide, rebuildProblem reports Broken",
+              p6Broken.volume == .broken
+              && p6Broken.replaceStep == nil
+              && brokenProblem?.contains("Broken") == true)
+    }
     let rf = Command.readFlash(address: 0x1F80)
     check("flash read: query class, opcode 0x20, address >> 7", rf.control == [0x00, 0x04, 0xEF, 0xFF] && rf.command == [0x20, 0x00, 0x00, 0x3F])
     let dump = (try? readFlash(dev: sdev, size: 0x400)) ?? []
@@ -427,6 +816,20 @@ func selfTest() -> Bool {
         check("reconnect: expected present alone matches",
               matchReconnectUnit(expectedID: "aaa", knownIDs: ["aaa"],
                                  candidates: [(id: "aaa", bsdNames: ["disk7"])]) == ["disk7"])
+        check("reconnect: Individual mode with 2 expected disks waits while only 1 disk is present",
+              matchReconnectUnit(expectedID: "aaa", knownIDs: known,
+                                 candidates: [(id: "aaa", bsdNames: ["disk7"])], minDiskCount: 2) == nil)
+        check("reconnect: Individual mode with 2 expected disks matches once both disks are present",
+              matchReconnectUnit(expectedID: "aaa", knownIDs: known,
+                                 candidates: [(id: "aaa", bsdNames: ["disk7", "disk8"])], minDiskCount: 2) == ["disk7", "disk8"])
+        check("reconnect: changed-ID fallback also requires minDiskCount disks",
+              matchReconnectUnit(expectedID: "aaa", knownIDs: known,
+                                 candidates: [(id: "ccc", bsdNames: ["disk7"])], minDiskCount: 2) == nil
+              && matchReconnectUnit(expectedID: "aaa", knownIDs: known,
+                                    candidates: [(id: "ccc", bsdNames: ["disk7", "disk8"])], minDiskCount: 2) == ["disk7", "disk8"])
+        check("reconnect: deadline fallback with minDiskCount 1 matches the single present disk",
+              matchReconnectUnit(expectedID: "aaa", knownIDs: known,
+                                 candidates: [(id: "aaa", bsdNames: ["disk7"])], minDiskCount: 1) == ["disk7"])
     }
 
     // --- Event log file ---
@@ -455,32 +858,30 @@ func selfTest() -> Bool {
     do {
         let fsim = ControllerSimulator()
         let fdev = Device(simulator: fsim)
-        fsim.forcedStatuses = [0xE0]
+        fsim.faults[0x11] = [.refuse(0xE0)]
         let retried = try? fdev.execute(.capabilities)
-        check("device: a CRC error is retried and the retry succeeds", retried?.status == 0x20 && retried?.reply.count == 0x48 && fsim.forcedStatuses.isEmpty)
-        fsim.forcedStatuses = [0xE0, 0xE0, 0xE0, 0xE0]
+        check("device: a CRC error is retried and the retry succeeds", retried?.ok == true && retried?.ack == .complete && retried?.reply.count == 0x48 && fsim.faults[0x11] == nil)
+        fsim.faults[0x15] = [.refuse(0xE0), .refuse(0xE0), .refuse(0xE0), .refuse(0xE0)]
         let gaveUp = try? fdev.execute(.raidStatus)
-        check("device: three failures in a row give up with the status and no reply", gaveUp?.status == 0xE0 && gaveUp?.reply.isEmpty == true && fsim.forcedStatuses.count == 1)
-        fsim.forcedStatuses = [0x33, 0x33, 0x33]
+        check("device: three failures in a row give up with the status and no reply", gaveUp?.ok == false && gaveUp?.ack == .refused(0xE0) && gaveUp?.reply.isEmpty == true && fsim.faults[0x15]?.count == 1)
+        fsim.faults[0x11] = [.refuse(0x33), .refuse(0x33), .refuse(0x33)]
         let unknown = try? fdev.execute(.capabilities)
-        check("device: a status outside the known set reads as Invalid Status", unknown?.status == 0xF4)
-        fsim.forcedStatuses = [0xFF, 0xFF, 0xFF]
+        check("device: a status outside the known set reads as Invalid Status", unknown?.ok == false && unknown?.ack == .invalid)
+        fsim.faults[0x11] = [.refuse(0xFF), .refuse(0xFF), .refuse(0xFF)]
         check("device: fetchAll throws when a read keeps failing", (try? fetchAll(fdev)) == nil)
-        fsim.forcedStatuses = []
-        fsim.busyReads = 3
+        fsim.faults = [:]
+        fsim.faults[0x17] = [.busy(3)]
         let settled = try? fdev.execute(.diskStatus)
-        check("device: waits through 'in process' for the final reply", settled?.status == 0x20 && settled?.reply == fsim.disks)
-        fsim.busyReads = 0
+        check("device: waits through 'in process' for the final reply", settled?.ok == true && settled?.ack == .complete && settled?.reply == fsim.disks)
         // The result sector still holds the disk status reply; a controller that stops answering
         // must time out once (no retries), not pass that old reply off as this command's.
-        fsim.silent = true
+        fsim.faults = [0x10: [.drop], 0x11: [.drop]]
         let t0 = Date()
         let timedOut = try? fdev.execute(.identify)
         let waited = Date().timeIntervalSince(t0)
-        check("device: no answer is a timeout, tried once", timedOut?.status == 0xF2 && waited >= 1.4 && waited < 3)
+        check("device: no answer is a timeout, tried once", timedOut?.ok == false && timedOut?.ack == .timeout && waited >= 1.4 && waited < 3)
         check("device: discovery ignores a controller that doesn't answer", (try? fetchAll(fdev)) == nil)
-        fsim.silent = false
-        check("device: answers again afterwards", (try? fdev.execute(.identify))?.status == 0x00)
+        check("device: answers again afterwards", (try? fdev.execute(.identify)).map { $0.ok && $0.ack == .done } == true)
         let missing: Bool = { do { _ = try Device(path: "/nonexistent/graid-selftest"); return false } catch { return "\(error)".contains("cannot open") } }()
         check("device: a path that can't be opened is an error, not a crash", missing)
     }

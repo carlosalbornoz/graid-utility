@@ -107,15 +107,18 @@ func volumeNameProblem(_ name: String, mode: TargetMode, format: VolumeFormat) -
 }
 
 /// Which reconnected unit a waiting plan belongs to, from one scan. nil = keep waiting.
+/// Requires at least `minDiskCount` disks (at least 1) to be present before matching.
 func matchReconnectUnit(expectedID: String, knownIDs: Set<String>,
-                        candidates: [(id: String, bsdNames: [String])]) -> [String]? {
+                        candidates: [(id: String, bsdNames: [String])],
+                        minDiskCount: Int = 1) -> [String]? {
+    let need = max(1, minDiskCount)
     // Exact unique ID identifies the controller; other units, known or new, never win against it.
     if let exact = candidates.first(where: { $0.id == expectedID }) {
-        return exact.bsdNames.isEmpty ? nil : exact.bsdNames
+        return exact.bsdNames.count >= need ? exact.bsdNames : nil
     }
     // Fallback if a firmware ever regenerates the unique ID across the reset: only proceed when
     // exactly one unfamiliar enclosure appeared, so a second enclosure can never be picked.
     let added = candidates.filter { !knownIDs.contains($0.id) }
-    guard added.count == 1, !added[0].bsdNames.isEmpty else { return nil }
+    guard added.count == 1, added[0].bsdNames.count >= need else { return nil }
     return added[0].bsdNames
 }

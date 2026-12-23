@@ -3,12 +3,13 @@
 // - The plan lives only in memory on an accepted mode change; quitting drops it with the process.
 // - Jobs are built only by `volumeJobs` from whole disks returned by `matchReconnectUnit`.
 // - `runPartitionJob` and `DiskOps.asAdmin` both validate whole-disk BSD names before running anything.
-// - Cancelling clears the plan; the cancel check runs before the first job and between jobs.
+// - Cancelling is allowed only while waiting for reconnect; once volume creation starts it runs
+//   to completion and reports its real result.
 
 import Foundation
 
 /// In-memory plan tied to one accepted mode change. Never persisted.
-struct PendingVolumePlan {
+struct PendingVolumePlan: Equatable {
     let id = UUID()
     let unitID: String
     let unitName: String
@@ -119,32 +120,30 @@ nonisolated func findCreatedVolumeURLs(on disks: [String], names: [String]) -> [
 
 extension AppModel {
     func beginVolumeWait(_ plan: PendingVolumePlan) {
-        pendingVolumePlan = plan
-        waitingForReconnect = true
-        suggestDiskUtility = false
-        revealVolumeURLs = []
-        message = Notice(.info, "Waiting for the G-RAID to reconnect…", waitingDetail(for: plan))
+        if case .changingMode = activity {
+            advance(to: .waitingForReconnect(plan))
+        } else {
+            guard begin(.waitingForReconnect(plan)) else { return }
+        }
+        message = Notice(.info, "Waiting for the G-RAID to reconnect…", waitingDetail(for: plan), action: .cancelWait)
         reconnectTask?.cancel()
         reconnectTask = Task { @MainActor in
             await self.waitAndCreateVolumes(for: plan)
         }
     }
 
-    /// Cancels the reconnect wait (and stops any subsequent volume job from starting), restoring
-    /// the manual Disk Utility post-change state.
+    /// Cancels the reconnect wait before volume creation starts, restoring the manual Disk Utility
+    /// post-change state. Does nothing once volume creation has begun.
     func cancelWait() {
-        guard let plan = pendingVolumePlan else { return }
-        pendingVolumePlan = nil
+        guard case .waitingForReconnect(let plan) = activity else { return }
         reconnectTask?.cancel()
         reconnectTask = nil
-        waitingForReconnect = false
-        isWorking = false
-        revealVolumeURLs = []
-        suggestDiskUtility = true
+        end()
         message = Notice(
             .info,
             "Switched to \(plan.mode.label)",
-            "Automatic volume setup was stopped; any volume already created stays. For any disk left blank, macOS may show an “initialize” prompt — Ignore keeps it blank, and you can create a volume in Disk Utility."
+            "Automatic volume setup was stopped. macOS may show an “initialize” prompt — Ignore keeps the disk blank, and you can create a volume in Disk Utility.",
+            action: .openDiskUtility
         )
         scheduleRefresh()
     }
@@ -161,76 +160,82 @@ extension AppModel {
         return "About 30 seconds. It comes back empty; \(targetNames) will be created on it (\(plan.choice.format.label))."
     }
 
-    private func isPlanActive(_ plan: PendingVolumePlan) -> Bool {
-        pendingVolumePlan?.id == plan.id && !Task.isCancelled
+    private func isWaiting(for plan: PendingVolumePlan) -> Bool {
+        guard case .waitingForReconnect(let current) = activity else { return false }
+        return current.id == plan.id && !Task.isCancelled
     }
 
     private func waitAndCreateVolumes(for plan: PendingVolumePlan) async {
+        let requiredDisks = plan.mode == .individual ? max(1, plan.expectedDiskCount) : 1
+        var partialMatch: (disks: [String], eventUnitID: String, eventUnitName: String)?
+
         while Date() < plan.deadline {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard isPlanActive(plan) else { return }
+            guard isWaiting(for: plan) else { return }
 
             let skip = ejectedDisks
             let scan = await Task.detached(priority: .userInitiated) {
                 Self.scan(skipping: skip)
             }.value
-            guard isPlanActive(plan) else { return }
+            guard isWaiting(for: plan) else { return }
 
             // Require the target mode so a pre-reset disk still reporting the old mode is ignored.
             let eligible = scan.units.filter { $0.caps.currentMode == plan.mode.rawValue }
-            guard var matched = matchReconnectUnit(
+            let candidates = eligible.map { ($0.id, $0.bsdNames) }
+
+            if let matched = matchReconnectUnit(
                 expectedID: plan.unitID,
                 knownIDs: plan.knownIDs,
-                candidates: eligible.map { ($0.id, $0.bsdNames) }
-            ) else { continue }
-
-            var matchedScanUnits = scan.units
-            var matchedEligible = eligible
-
-            // In Individual mode with two drives, give the second disk one extra poll to appear
-            // in case macOS enumerates the two bays slightly apart.
-            if plan.mode == .individual && plan.expectedDiskCount > 1
-                && matched.count < plan.expectedDiskCount && Date() < plan.deadline {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard isPlanActive(plan) else { return }
-                let retrySkip = ejectedDisks
-                let rescan = await Task.detached(priority: .userInitiated) {
-                    Self.scan(skipping: retrySkip)
-                }.value
-                guard isPlanActive(plan) else { return }
-                let retryEligible = rescan.units.filter { $0.caps.currentMode == plan.mode.rawValue }
-                if let updated = matchReconnectUnit(
-                    expectedID: plan.unitID,
-                    knownIDs: plan.knownIDs,
-                    candidates: retryEligible.map { ($0.id, $0.bsdNames) }
-                ) {
-                    matched = updated
-                    matchedScanUnits = rescan.units
-                    matchedEligible = retryEligible
-                }
+                candidates: candidates,
+                minDiskCount: requiredDisks
+            ) {
+                let matchedUnit = eligible.first { $0.bsdNames == matched }
+                let eventUnitID = matchedUnit?.id ?? plan.unitID
+                let eventUnitName = matchedUnit.map { Self.names(scan.units)[$0.id] ?? $0.baseName } ?? plan.unitName
+                await createVolumes(for: plan, on: matched, eventUnitID: eventUnitID, eventUnitName: eventUnitName)
+                return
             }
 
-            let matchedUnit = matchedEligible.first { $0.bsdNames == matched }
-            let eventUnitID = matchedUnit?.id ?? plan.unitID
-            let eventUnitName = matchedUnit.map { Self.names(matchedScanUnits)[$0.id] ?? $0.baseName } ?? plan.unitName
-            await createVolumes(for: plan, on: matched, eventUnitID: eventUnitID, eventUnitName: eventUnitName)
-            return
+            // In Individual mode with two drives, keep polling until both disks appear or the
+            // deadline passes; track the latest single-disk match for the deadline fallback.
+            if requiredDisks > 1 {
+                if let partial = matchReconnectUnit(
+                    expectedID: plan.unitID,
+                    knownIDs: plan.knownIDs,
+                    candidates: candidates,
+                    minDiskCount: 1
+                ) {
+                    let matchedUnit = eligible.first { $0.bsdNames == partial }
+                    let eventUnitID = matchedUnit?.id ?? plan.unitID
+                    let eventUnitName = matchedUnit.map { Self.names(scan.units)[$0.id] ?? $0.baseName } ?? plan.unitName
+                    partialMatch = (partial, eventUnitID, eventUnitName)
+                } else {
+                    partialMatch = nil
+                }
+            }
         }
 
-        guard isPlanActive(plan) else { return }
+        guard isWaiting(for: plan) else { return }
+        if let partial = partialMatch {
+            await createVolumes(for: plan, on: partial.disks,
+                                eventUnitID: partial.eventUnitID, eventUnitName: partial.eventUnitName,
+                                missingExpectedDisk: true)
+            return
+        }
         finishVolumeCreation(
             for: plan,
             notice: Notice(
                 .problem,
                 "Switched to \(plan.mode.label), but the volume wasn't created",
-                "The G-RAID didn't reconnect within 90 seconds — it may still be starting up or waiting for access. Create the volume in Disk Utility when the disk appears."
-            ),
-            suggestDiskUtility: true
+                "The G-RAID didn't reconnect within 90 seconds — it may still be starting up or waiting for access. Create the volume in Disk Utility when the disk appears.",
+                action: .openDiskUtility
+            )
         )
     }
 
     private func createVolumes(for plan: PendingVolumePlan, on matchedDisks: [String],
-                               eventUnitID: String, eventUnitName: String) async {
+                               eventUnitID: String, eventUnitName: String,
+                               missingExpectedDisk: Bool = false) async {
         let sortedDisks = matchedDisks.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
         let jobs = volumeJobs(mode: plan.mode, name: plan.choice.name, format: plan.choice.format, disks: sortedDisks)
         guard !jobs.isEmpty else {
@@ -239,29 +244,29 @@ extension AppModel {
                 notice: Notice(
                     .problem,
                     "Switched to \(plan.mode.label), but the volume wasn't created",
-                    "No valid whole disk was found for the reconnected G-RAID. Create the volume in Disk Utility when the disk appears."
-                ),
-                suggestDiskUtility: true
+                    "No valid whole disk was found for the reconnected G-RAID. Create the volume in Disk Utility when the disk appears.",
+                    action: .openDiskUtility
+                )
             )
             return
         }
+
+        guard isWaiting(for: plan) else { return }
+        advance(to: .creatingVolume(plan))
 
         let createdNames = jobs.map(\.volumeName)
         let quotedNames = ListFormatter.localizedString(byJoining: createdNames.map { "“\($0)”" })
         message = Notice(.info, "Creating \(quotedNames)…", "\(plan.choice.format.label) (GPT) on the reconnected G-RAID.")
 
+        // Once creatingVolume has started, stay busy until the erase (including any admin fallback) finishes.
         var failure: String?
         for (index, job) in jobs.enumerated() {
-            // Check cancel before the first job and between jobs; never interrupt a running job.
-            guard isPlanActive(plan) else { return }
             if let error = await runPartitionJob(job) {
-                guard isPlanActive(plan) else { return }
                 if isPermissionError(error) {
                     let remaining = Array(jobs[index...])
                     let adminError = await Task.detached(priority: .userInitiated) {
                         DiskOps.asAdmin("eraseDisk", eraseJobs: remaining)
                     }.value
-                    guard isPlanActive(plan) else { return }
                     if let adminError {
                         failure = adminError.isEmpty ? "the password prompt was cancelled" : adminError
                     }
@@ -273,8 +278,6 @@ extension AppModel {
             }
         }
 
-        guard isPlanActive(plan) else { return }
-
         if let failure {
             let reason = failure.hasSuffix(".") ? failure : "\(failure)."
             finishVolumeCreation(
@@ -282,9 +285,9 @@ extension AppModel {
                 notice: Notice(
                     .problem,
                     "Switched to \(plan.mode.label), but the volume wasn't created",
-                    "\(reason) Create the volume in Disk Utility when the disk appears."
-                ),
-                suggestDiskUtility: true
+                    "\(reason) Create the volume in Disk Utility when the disk appears.",
+                    action: .openDiskUtility
+                )
             )
             return
         }
@@ -295,13 +298,11 @@ extension AppModel {
         }.value
         if urls.isEmpty {
             try? await Task.sleep(nanoseconds: 500_000_000)
-            guard isPlanActive(plan) else { return }
             urls = await Task.detached(priority: .userInitiated) {
                 findCreatedVolumeURLs(on: targetDisks, names: createdNames)
             }.value
         }
 
-        guard isPlanActive(plan) else { return }
         log([GRAIDEvent(
             unitID: eventUnitID,
             unitName: eventUnitName,
@@ -310,24 +311,31 @@ extension AppModel {
             title: "Volume created",
             detail: "\(plan.choice.format.label) · \(createdNames.joined(separator: ", "))"
         )])
-        let detail = urls.isEmpty ? "The volume was created, though macOS hasn't mounted it yet." : nil
+        let detail: String?
+        let action: NoticeAction
+        if missingExpectedDisk {
+            let mountNote = urls.isEmpty ? " macOS hasn't mounted the created volume yet." : ""
+            detail = "Only one disk appeared before the wait timed out. Create a volume on the second disk in Disk Utility when it appears.\(mountNote)"
+            action = .openDiskUtility
+        } else {
+            detail = urls.isEmpty ? "The volume was created, though macOS hasn't mounted it yet." : nil
+            action = urls.isEmpty ? .openDiskUtility : .reveal(urls)
+        }
         finishVolumeCreation(
             for: plan,
-            notice: Notice(.done, "Switched to \(plan.mode.label) and created \(quotedNames)", detail),
-            suggestDiskUtility: urls.isEmpty,
-            revealURLs: urls
+            notice: Notice(.done, "Switched to \(plan.mode.label) and created \(quotedNames)", detail, action: action)
         )
     }
 
-    private func finishVolumeCreation(for plan: PendingVolumePlan, notice: Notice,
-                                      suggestDiskUtility: Bool = false, revealURLs: [URL] = []) {
-        guard pendingVolumePlan?.id == plan.id else { return }
-        pendingVolumePlan = nil
+    private func finishVolumeCreation(for plan: PendingVolumePlan, notice: Notice) {
+        switch activity {
+        case .waitingForReconnect(let current), .creatingVolume(let current):
+            guard current.id == plan.id else { return }
+        default:
+            return
+        }
         reconnectTask = nil
-        waitingForReconnect = false
-        isWorking = false
-        self.suggestDiskUtility = suggestDiskUtility
-        self.revealVolumeURLs = revealURLs
+        end()
         message = notice
         scheduleRefresh(after: 0.5)
     }

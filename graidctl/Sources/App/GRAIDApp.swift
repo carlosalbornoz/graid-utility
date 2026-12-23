@@ -96,11 +96,11 @@ struct AccessView: View {
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 460)
-            if model.isWorking || model.wakingDrives {
+            if model.activity == .requestingAccess || model.activity == .waking {
                 // The first read after the password wakes the drives: ~30 s with nothing else to show.
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(model.isWorking ? "Waiting for your password…" : "Access allowed. Waking the drives… this can take about 30 seconds.")
+                    Text(model.activity == .requestingAccess ? "Waiting for your password…" : "Access allowed. Waking the drives… this can take about 30 seconds.")
                         .foregroundStyle(.secondary)
                 }
                 .frame(height: 32)
@@ -108,6 +108,7 @@ struct AccessView: View {
                 Button("Allow Access…") { model.requestAccess() }
                     .controlSize(.large)
                     .keyboardShortcut(.defaultAction)
+                    .disabled(!model.canStartOperation)
             }
             Text("Found: \(model.lockedDisks.joined(separator: ", "))").font(.caption).foregroundStyle(.tertiary)
         }
@@ -135,10 +136,13 @@ extension TargetMode {
 // MARK: - Change RAID mode (two steps: choose, then confirm the erase)
 
 struct ChangeModeSheet: View {
+    @EnvironmentObject var model: AppModel
     let unit: Unit
     var preview: (step: Int, choice: TargetMode?, backedUp: Bool, createVolume: Bool, format: VolumeFormat)? = nil   // used by tests/render_previews.sh
     let commit: (TargetMode, String, VolumeChoice?) -> Void
     let cancel: () -> Void
+
+    private var liveUnit: Unit { model.units.first { $0.id == unit.id } ?? unit }
 
     final class Form: ObservableObject {
         @Published var step = 1
@@ -159,7 +163,7 @@ struct ChangeModeSheet: View {
         .padding(22)
         .frame(width: 540)
         .onAppear {
-            if !unit.caps.raidSetName.isEmpty { form.name = unit.caps.raidSetName }
+            if !liveUnit.caps.raidSetName.isEmpty { form.name = liveUnit.caps.raidSetName }
             form.volumeName = form.name
             if let p = preview {
                 form.step = p.step
@@ -211,7 +215,7 @@ struct ChangeModeSheet: View {
     }
 
     /// Modes the user can switch to (everything except the current one).
-    private var alternatives: [TargetMode] { TargetMode.allCases.filter { $0 != unit.currentTarget } }
+    private var alternatives: [TargetMode] { TargetMode.allCases.filter { $0 != liveUnit.currentTarget } }
 
     private func sectionLabel(_ s: String) -> some View {
         Text(s.uppercased()).font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.bottom, -8)
@@ -222,15 +226,15 @@ struct ChangeModeSheet: View {
         // Same layout as the option rows: mode icon on the left, indicator on the right,
         // both vertically centred on the card.
         HStack(alignment: .center, spacing: 12) {
-            ModeDiagram(mode: unit.currentTarget)
+            ModeDiagram(mode: liveUnit.currentTarget)
             VStack(alignment: .leading, spacing: 3) {
-                if let cur = unit.currentTarget {
+                if let cur = liveUnit.currentTarget {
                     ModeName(mode: cur, raw: cur.rawValue, font: .body.weight(.semibold))
                     Text(cur.summary).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Text(currentResultText).font(.caption).foregroundStyle(.secondary)
                 } else {
-                    Text(modeText(unit.caps.currentMode)).font(.body.weight(.semibold))
-                    Text(unit.statusText).font(.callout).foregroundStyle(.secondary)
+                    Text(modeText(liveUnit.caps.currentMode)).font(.body.weight(.semibold))
+                    Text(liveUnit.statusText).font(.callout).foregroundStyle(.secondary)
                 }
             }
             Spacer()
@@ -240,13 +244,13 @@ struct ChangeModeSheet: View {
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.green, lineWidth: 1))
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Current mode: \(unit.currentTarget?.label ?? modeText(unit.caps.currentMode))")
+        .accessibilityLabel("Current mode: \(liveUnit.currentTarget?.label ?? modeText(liveUnit.caps.currentMode))")
     }
 
     private var currentResultText: String {
-        let used = unit.usedBytes > 0 ? " · \(formatBytes(unit.usedBytes)) used" : ""
+        let used = liveUnit.usedBytes > 0 ? " · \(formatBytes(liveUnit.usedBytes)) used" : ""
         // The current size is known from the controller, so no estimate here.
-        return "\(unit.capacityText) now" + used
+        return "\(liveUnit.capacityText) now" + used
     }
 
     private func modeRow(_ mode: TargetMode) -> some View {
@@ -257,7 +261,7 @@ struct ChangeModeSheet: View {
                 VStack(alignment: .leading, spacing: 3) {
                     ModeName(mode: mode, raw: mode.rawValue, font: .body.weight(.semibold))
                     Text(mode.summary).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Text(unit.resultText(for: mode)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(liveUnit.resultText(for: mode)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 Image(systemName: selected ? "largecircle.fill.circle" : "circle")
@@ -275,15 +279,21 @@ struct ChangeModeSheet: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private var problem: String? {
-        guard let c = form.choice else { return nil }
-        return modeChangeProblem(mode: c, name: form.name, disks: unit.disks)
+    private var problem: String? { problem(for: form.choice) }
+
+    private func problem(for choice: TargetMode?) -> String? {
+        if !model.canStartOperation { return "Another operation is in progress." }
+        if let blocker = liveUnit.modeChangeBlocker { return blocker }
+        guard let c = choice else { return nil }
+        if c == liveUnit.currentTarget { return "The G-RAID is already in \(c.label) mode." }
+        return modeChangeProblem(mode: c, name: form.name, disks: liveUnit.disks)
     }
 
     // Step 2: what is lost, what you get, what happens next, and a backup checkbox.
     private var confirmStep: some View {
         let mode = form.choice ?? .raid1
-        let used = unit.volumes.reduce(0) { $0 + $1.used }
+        let confirmProblem = problem(for: mode)
+        let used = liveUnit.volumes.reduce(0) { $0 + $1.used }
         return VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .center, spacing: 14) {
                 asset("Img_Device_GRAID").resizable().scaledToFit().foregroundStyle(.secondary).frame(width: 72)
@@ -295,11 +305,11 @@ struct ChangeModeSheet: View {
             }
             lossBar(used: used)
             HStack(spacing: 10) {
-                SetupCard(label: "Now", symbol: unit.currentTarget?.symbol ?? "externaldrive",
-                          mode: unit.currentTarget?.name ?? modeText(unit.caps.currentMode),
-                          detail: unit.currentTarget.map(Self.layout) ?? "",
+                SetupCard(label: "Now", symbol: liveUnit.currentTarget?.symbol ?? "externaldrive",
+                          mode: liveUnit.currentTarget?.name ?? modeText(liveUnit.caps.currentMode),
+                          detail: liveUnit.currentTarget.map(Self.layout) ?? "",
                           fraction: nowCapacity > 0 ? used / nowCapacity : 0,
-                          usage: unit.volumes.isEmpty ? formatBytes(nowCapacity) : "\(formatBytes(used)) used of \(formatBytes(nowCapacity))",
+                          usage: liveUnit.volumes.isEmpty ? formatBytes(nowCapacity) : "\(formatBytes(used)) used of \(formatBytes(nowCapacity))",
                           usageColor: .primary)
                 Image(systemName: "arrow.right").font(.system(size: 14, weight: .semibold)).foregroundStyle(.secondary)
                     .accessibilityHidden(true)
@@ -315,7 +325,7 @@ struct ChangeModeSheet: View {
             ])
             DisclosureGroup(isExpanded: $form.showDisks) {
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach(unit.disks.presentPorts, id: \.index) { p in
+                    ForEach(liveUnit.disks.presentPorts, id: \.index) { p in
                         Text("Disk \(p.index + 1): Model \(p.model) · Serial \(p.serial) · \(formatBytes(p.capacityBytes))")
                             .textSelection(.enabled)
                     }
@@ -328,6 +338,11 @@ struct ChangeModeSheet: View {
             Toggle(isOn: $form.backedUp) { Text("My files are backed up somewhere else") }
                 .toggleStyle(.checkbox)
             volumeSetupCard(mode: mode)
+            if let p = confirmProblem {
+                Label(p, systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Button("Back") { form.step = 1 }
                 Spacer()
@@ -337,7 +352,7 @@ struct ChangeModeSheet: View {
                     commit(mode, form.name, volume)
                 }
                 .buttonStyle(.borderedProminent).tint(.red)
-                .disabled(!form.backedUp || volumeProblem != nil)
+                .disabled(!form.backedUp || confirmProblem != nil || volumeProblem != nil)
             }
         }
     }
@@ -418,8 +433,8 @@ struct ChangeModeSheet: View {
 
     /// The red bar that says what is lost, with the amount when it can be measured.
     private func lossBar(used: Double) -> some View {
-        let names = unit.volumes.map(\.name)
-        let unmounted = unit.unmountedVolumes.map(\.name)
+        let names = liveUnit.volumes.map(\.name)
+        let unmounted = liveUnit.unmountedVolumes.map(\.name)
         let title: String
         if !names.isEmpty && used > 0 {
             title = "\(formatBytes(used)) of files on \(ListFormatter.localizedString(byJoining: names)) will be deleted"
@@ -451,11 +466,11 @@ struct ChangeModeSheet: View {
     }
 
     private func capacity(_ mode: TargetMode) -> Double {
-        let ports = unit.disks.presentPorts
+        let ports = liveUnit.disks.presentPorts
         guard let first = ports.first else { return 0 }
         return modeCapacity(mode, members: ports.map(\.totalBlocks), bytesPerBlock: UInt64(first.bytesPerBlock)).usable
     }
-    private var nowCapacity: Double { unit.currentTarget.map(capacity) ?? unit.volumeBytes }
+    private var nowCapacity: Double { liveUnit.currentTarget.map(capacity) ?? liveUnit.volumeBytes }
 
     private static func layout(_ mode: TargetMode) -> String {
         switch mode {
@@ -475,7 +490,7 @@ struct ChangeModeSheet: View {
     }
 
     private var disksSummary: String {
-        let models = unit.disks.presentPorts.map(\.model)
+        let models = liveUnit.disks.presentPorts.map(\.model)
         if let first = models.first, models.allSatisfy({ $0 == first }) { return "Disks: \(models.count) × \(first)" }
         return "Disks: " + models.joined(separator: ", ")
     }

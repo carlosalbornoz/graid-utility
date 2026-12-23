@@ -28,24 +28,25 @@ struct UnitSnapshot: Equatable {
     let id: String
     let name: String
     let mode: UInt8
-    let volumeStatus: UInt8
-    let ports: [Int: UInt8]          // bay index → disk status, present disks only
+    let volume: VolumeState
+    let ports: [Int: DiskState]      // bay index → disk state, present disks only
     let portModels: [Int: String]
 
-    init(id: String, name: String, caps: Capabilities, raid: RaidStatus, disks: DiskStatus) {
+    init(id: String, name: String, status: UnitStatus) {
         self.id = id
         self.name = name
-        mode = caps.currentMode
-        volumeStatus = raid.volume(0).status
-        var p: [Int: UInt8] = [:], m: [Int: String] = [:]
-        for port in disks.presentPorts { p[port.index] = port.status; m[port.index] = port.model }
+        mode = status.mode
+        volume = status.volume
+        var p: [Int: DiskState] = [:], m: [Int: String] = [:]
+        for port in status.disks.presentPorts { p[port.index] = port.state; m[port.index] = port.model }
         ports = p
         portModels = m
     }
-}
 
-private let badDisk: Set<UInt8> = [3, 5, 6, 7, 8]          // missing, ID mismatch, rejected, predictive, failed
-private let badArray: Set<UInt8> = [1, 3, 4, 7, 0x11]      // degraded, rebuild failed, data lost, verify failed, broken
+    init(id: String, name: String, caps: Capabilities, raid: RaidStatus, disks: DiskStatus) {
+        self.init(id: id, name: name, status: UnitStatus(caps: caps, raid: raid, disks: disks))
+    }
+}
 
 /// Events between two scans. `confirmedGone` lists units that disappeared for real (their disk
 /// is gone or they were missing twice in a row); others missing once are ignored as a glitch.
@@ -63,31 +64,35 @@ func diffSnapshots(old: [String: UnitSnapshot], new: [String: UnitSnapshot], con
         if o.mode != u.mode {
             ev(u, .config, .info, "RAID mode changed", "\(modeText(o.mode)) → \(modeText(u.mode))")
         }
-        if o.volumeStatus != u.volumeStatus && u.mode != 0 {
-            let from = volumeStatusText(o.volumeStatus), to = volumeStatusText(u.volumeStatus)
-            if o.volumeStatus == 2 && u.volumeStatus == 0 {
+        if o.volume != u.volume && u.mode != 0 {
+            let from = o.volume.text, to = u.volume.text
+            if o.volume.isRebuilding && u.volume == .online {
                 ev(u, .array, .info, "Rebuild finished", "The array is online again.")
-            } else if u.volumeStatus == 2 {
+            } else if o.volume == .rebuildingPaused && u.volume == .rebuilding {
+                ev(u, .array, .warning, "Rebuild resumed", "\(from) → \(to)")
+            } else if u.volume == .rebuilding {
                 ev(u, .array, .warning, "Rebuild started", "\(from) → \(to)")
-            } else if badArray.contains(u.volumeStatus) {
-                ev(u, .array, .critical, "Array \(to.lowercased())", "\(from) → \(to)")
-            } else if u.volumeStatus == 0 {
+            } else if u.volume == .online {
                 ev(u, .array, .info, "Array online", "\(from) → \(to)")
             } else {
-                ev(u, .array, .warning, "Array \(to.lowercased())", "\(from) → \(to)")
+                ev(u, .array, u.volume.eventSeverity, "Array \(to.lowercased())", "\(from) → \(to)")
             }
         }
         for bay in Set(o.ports.keys).union(u.ports.keys).sorted() {
             let label = "Disk \(bay + 1)"
             switch (o.ports[bay], u.ports[bay]) {
             case (nil, let n?):
-                ev(u, .disk, .info, "\(label) inserted", "\(u.portModels[bay] ?? "") · \(diskStatusDisplay(n))")
+                ev(u, .disk, .info, "\(label) inserted", "\(u.portModels[bay] ?? "") · \(n.displayText)")
             case (_?, nil):
                 ev(u, .disk, .warning, "\(label) removed", o.portModels[bay] ?? "")
             case (let a?, let b?) where a != b:
-                let sev: EventSeverity = badDisk.contains(b) ? .critical : (b == 0 || b == 9 ? .info : .warning)
-                let title = b == 7 ? "\(label) predicts failure" : b == 6 ? "\(label) being checked" : "\(label) \(diskStatusDisplay(b).lowercased())"
-                ev(u, .disk, sev, title, "\(diskStatusText(a)) → \(diskStatusText(b))")
+                let title: String
+                switch b {
+                case .predictiveFailure: title = "\(label) predicts failure"
+                case .rejected: title = "\(label) being checked"
+                default: title = "\(label) \(b.displayText.lowercased())"
+                }
+                ev(u, .disk, b.eventSeverity, title, "\(a.text) → \(b.text)")
             default: break
             }
         }

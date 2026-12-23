@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import DiskArbitration
 import Foundation
 
@@ -8,14 +9,26 @@ struct Unit: Identifiable {
     let path: String
     let bsdNames: [String]
     let productName: String
-    let caps: Capabilities
-    let raid: RaidStatus
-    let disks: DiskStatus
+    let status: UnitStatus
+    var caps: Capabilities { status.caps }
+    var raid: RaidStatus { status.raid }
+    var disks: DiskStatus { status.disks }
     /// Every partition on the unit's disks: volumes, system partitions, unreadable ones.
     var partitions: [Partition] = []
     /// How far a running RAID 1 rebuild has got, read from controller RAM (nil when none runs
     /// or the firmware's layout isn't known).
     var rebuild: RebuildPosition? = nil
+
+    init(path: String, bsdNames: [String], productName: String,
+         caps: Capabilities, raid: RaidStatus, disks: DiskStatus,
+         partitions: [Partition] = [], rebuild: RebuildPosition? = nil) {
+        self.path = path
+        self.bsdNames = bsdNames
+        self.productName = productName
+        self.status = UnitStatus(caps: caps, raid: raid, disks: disks)
+        self.partitions = partitions
+        self.rebuild = rebuild
+    }
 
     /// Mounted volumes (never system partitions such as EFI, even when mounted).
     var volumes: [MountedVolume] {
@@ -31,7 +44,7 @@ struct Unit: Identifiable {
     var hasMountedPartitions: Bool { partitions.contains(where: \.isMounted) }
 
     var model: DeviceModel { DeviceModel.identify(caps) }
-    func snapshot(named name: String) -> UnitSnapshot { UnitSnapshot(id: id, name: name, caps: caps, raid: raid, disks: disks) }
+    func snapshot(named name: String) -> UnitSnapshot { UnitSnapshot(id: id, name: name, status: status) }
 
     /// The array name, or the product name in Individual mode (see `unitNames`).
     var baseName: String {
@@ -43,29 +56,24 @@ struct Unit: Identifiable {
         var rank: Int { self == .good ? 0 : self == .attention ? 1 : 2 } }
 
     var health: Health {
-        let ports = disks.presentPorts.map(\.status)
+        let ports = disks.presentPorts.map(\.state)
         if caps.currentMode == 0xF || caps.currentMode == 0x10 { return .bad }
-        if ports.contains(where: { [3, 5, 6, 8].contains($0) }) { return .bad } // missing, ID mismatch, rejected, failed
-        if ports.contains(7) { return .attention }                                // predictive failure
+        if ports.contains(where: \.lostCopy) { return .bad }
+        if ports.contains(.predictiveFailure) { return .attention }
         if caps.currentMode == 0 { return ports.isEmpty ? .attention : .good }
-        switch volumeStatus {
-        case 0: return .good
-        case 3, 4, 7, 0x11: return .bad
-        default: return .attention
-        }
+        if volumeStatus == .online { return .good }
+        if volumeStatus.isFailed { return .bad }
+        return .attention
     }
 
     var statusText: String {
         if caps.currentMode == 0xF || caps.currentMode == 0x10 { return vhddReasonText(raid.vhddReason) }
-        if caps.currentMode == 0 { return disks.presentPorts.allSatisfy { $0.status == 0 } ? "Online" : "Check disks" }
-        return volumeStatusText(volumeStatus)
+        if caps.currentMode == 0 { return disks.presentPorts.allSatisfy { $0.state == .online } ? "Online" : "Check disks" }
+        return volumeStatus.text
     }
 
-    /// The volume status, corrected for a RAID 1 member the controller reports Missing.
-    var volumeStatus: UInt8 {
-        effectiveVolumeStatus(mode: caps.currentMode, volumeStatus: raid.volume(0).status,
-                              portStatuses: disks.presentPorts.map(\.status))
-    }
+    /// The effective volume state, computed once in `status`.
+    var volumeStatus: VolumeState { status.volume }
 
     var capacityText: String {
         let v = raid.volume(0)
@@ -91,16 +99,11 @@ struct Unit: Identifiable {
 
     var currentTarget: TargetMode? { TargetMode(rawValue: caps.currentMode) }
 
-    /// Each of the two bays' disk status, nil when the bay is empty.
-    var bayStatuses: [UInt8?] {
-        let present = disks.presentPorts
-        return (0..<2).map { i in present.first { $0.index == i }?.status }
-    }
+    /// Each of the two bays' disk state, nil when the bay is empty.
+    var bayStatuses: [DiskState?] { status.bays }
 
     /// Where replacing a RAID 1 drive stands, or nil when nothing needs replacing.
-    var replaceStep: ReplaceStep? {
-        computeReplaceStep(mode: caps.currentMode, volumeStatus: volumeStatus, bays: bayStatuses)
-    }
+    var replaceStep: ReplaceStep? { status.replaceStep }
 
     /// The mirrored volume's size, and the smallest drive that can replace a member.
     var volumeBytes: Double { Double(raid.volume(0).bytesPerBlock) * Double(raid.volume(0).totalBlocks) }
@@ -111,9 +114,20 @@ struct Unit: Identifiable {
     var usedBytes: Double { volumes.reduce(0) { $0 + $1.used } }
 
     // The controller never reports rebuild progress (FIRMWARE.md "Rebuild"), only the status.
-    var isBusy: Bool { [2, 5, 6, 8, 9].contains(raid.volume(0).status) }
+    var isBusy: Bool { status.volume.isBusy }
     /// The controller is working right now: rebuilding, migrating or verifying, not paused.
-    var isActive: Bool { [2, 5, 6].contains(raid.volume(0).status) }
+    var isActive: Bool { status.volume.isActive }
+
+    /// Why a mode change can't run on this unit right now, or nil.
+    var modeChangeBlocker: String? {
+        if !model.canChangeMode { return "Mode changes are turned off for this unrecognised model." }
+        if isBusy {
+            if let b = replaceStep?.bay { return "You can change the RAID mode once the copy onto Bay \(b + 1) finishes." }
+            return "You can change the RAID mode once the G-RAID finishes what it's doing (\(statusText.lowercased()))."
+        }
+        if disks.presentPorts.isEmpty { return "Insert disks to set up the array." }
+        return nil
+    }
 }
 
 /// A drive seen in a bay, kept so a missing drive can still be named.
@@ -137,6 +151,61 @@ final class AppModel: ObservableObject {
     // Lives for the process: its tasks capture self strongly on purpose.
     enum Phase: Equatable { case scanning, noDevice, needsAccess, needsFullDiskAccess, ready, startingUp, ejected }
 
+    enum Activity: Equatable {
+        enum MountStage: Equatable { case running, awaitingFirstRead }
+
+        case idle
+        case requestingAccess
+        case waking
+        case ejecting
+        case mounting(MountStage)
+        case partitionOp
+        case spinCheck
+        case changingMode
+        case waitingForReconnect(PendingVolumePlan)
+        case creatingVolume(PendingVolumePlan)
+        case rebuilding
+
+        /// Background scans pause during active operations, except `.waking` and
+        /// `.mounting(.awaitingFirstRead)`, which both finish on their first completed scan.
+        var pausesRefresh: Bool {
+            switch self {
+            case .idle, .waking, .mounting(.awaitingFirstRead): return false
+            case .requestingAccess, .ejecting, .mounting(.running), .partitionOp,
+                 .spinCheck, .changingMode, .waitingForReconnect, .creatingVolume, .rebuilding:
+                return true
+            }
+        }
+
+        /// Non-nil while quitting should be blocked or confirmed.
+        var quitProtection: (title: String, detail: String, allowQuitAnyway: Bool)? {
+            switch self {
+            case .changingMode:
+                return ("G-RAID Utility is finishing a mode change",
+                        "Wait for the G-RAID to answer before quitting.",
+                        false)
+            case .waitingForReconnect:
+                return ("G-RAID Utility is finishing a mode change",
+                        "It's waiting for the G-RAID to reconnect so it can create the new volume. If you quit now, the mode change still completes, and you can create the volume yourself in Disk Utility.",
+                        true)
+            case .creatingVolume:
+                return ("G-RAID Utility is creating the new volume",
+                        "Wait for the format to finish before quitting.",
+                        false)
+            case .rebuilding:
+                return ("G-RAID Utility is starting a rebuild",
+                        "Wait for the G-RAID to answer before quitting.",
+                        false)
+            case .ejecting:
+                return ("G-RAID Utility is ejecting the G-RAID",
+                        "Wait for the volumes to finish unmounting before quitting.",
+                        false)
+            case .idle, .requestingAccess, .waking, .mounting, .partitionOp, .spinCheck:
+                return nil
+            }
+        }
+    }
+
     static let shared = AppModel()
 
     @Published var phase: Phase = .scanning
@@ -144,21 +213,12 @@ final class AppModel: ObservableObject {
     @Published var selectedID: String?
     @Published var lockedDisks: [String] = []   // external SATA disks we can't read yet
     @Published var message: Notice?
-    @Published var isWorking = false
-    /// Access was just granted and the first read is under way. Drives that were asleep take
-    /// about 14 s each to spin up (one after the other), so this can last ~30 s.
-    @Published var wakingDrives = false
+    @Published private(set) var activity: Activity = .idle
     @Published var lastUpdated: Date?
     /// Feedback for a refresh the user asked for (the toolbar button or ⌘R).
     enum UserRefresh { case idle, running, done }
     @Published private(set) var userRefresh: UserRefresh = .idle
     private var userRefreshStarted = Date.distantPast
-    @Published var suggestDiskUtility = false
-    /// True after an accepted mode change while waiting to create the volume on reconnect.
-    @Published var waitingForReconnect = false
-    /// Newly created volumes to reveal in Finder from the notice bar.
-    @Published var revealVolumeURLs: [URL] = []
-    var pendingVolumePlan: PendingVolumePlan?
     var reconnectTask: Task<Void, Never>?
     /// G-RAIDs connected over USB: the controller can only be managed over Thunderbolt.
     @Published var usbGRAIDs: [Candidate] = []
@@ -171,20 +231,50 @@ final class AppModel: ObservableObject {
     @Published var ejectedDisks: Set<String> = []
     /// Volumes that were mounted before an eject, per unit, so one unit's eject can't wipe another's.
     private var ejectedVolumes: [String: [String]] = [:]
-    /// True while Mount Again is running (shown on its button).
-    @Published var mounting = false
-    /// Set when Mount Again succeeds; the first status read that starts after it ends `mounting`.
-    private var awaitingReadAfterMount = false
     /// The section shown on the right of the main window.
     @Published var tab: MainTab = .array
     /// Whether the Volumes tab lists system partitions (EFI and so on).
     @Published var showSystemPartitions = false
     /// The speed test currently shown, if any.
-    @Published var speedTest: SpeedTest?
+    @Published var speedTest: SpeedTest? {
+        didSet {
+            speedTestCancellable = speedTest?.$stage
+                .dropFirst()
+                .sink { [weak self] _ in self?.objectWillChange.send() }
+        }
+    }
+    private var speedTestCancellable: AnyCancellable?
+
+    var isSpeedTestRunning: Bool { speedTest?.running == true }
+    var isBusy: Bool { activity != .idle || isSpeedTestRunning }
+    var canStartOperation: Bool { !isBusy }
+    var isMounting: Bool {
+        if case .mounting = activity { return true }
+        return false
+    }
+    var isWaking: Bool { activity == .waking }
+    private var pausesRefresh: Bool { activity.pausesRefresh || isSpeedTestRunning }
+
+    func begin(_ next: Activity) -> Bool {
+        guard canStartOperation, next != .idle else { return false }
+        activity = next
+        return true
+    }
+
+    func advance(to next: Activity) {
+        activity = next
+    }
+
+    func end() {
+        activity = .idle
+    }
+
+    /// For tests/render_previews.sh: show an in-progress activity without running an operation.
+    func previewActivity(_ next: Activity) { activity = next }
 
     func startSpeedTest(_ unit: Unit, volume: MountedVolume? = nil) {
         // One at a time: a second test would share the first one's temporary file.
-        guard speedTest == nil, let v = volume ?? unit.writableVolumes.first else { return }
+        guard canStartOperation, speedTest == nil, let v = volume ?? unit.writableVolumes.first else { return }
         let test = SpeedTest(volume: v)
         let key = "lastSpeedTest." + unit.id
         test.onFinish = { w, r, size in
@@ -200,19 +290,39 @@ final class AppModel: ObservableObject {
     }
     /// When a G-RAID was first seen locked (for the unlock service's grace period).
     @Published var lockedSince: Date?
-    /// True while the unlock service is expected to unlock a just-connected G-RAID.
+    /// Cached result of `UnlockService.status()`, always refreshed off the main thread.
+    @Published private(set) var unlockServiceState: UnlockService.State = .notInstalled
+    private var unlockServiceCheckedAt = Date.distantPast
+    private var checkingUnlockService = false
+    /// True while the unlock service is running and expected to unlock a just-connected G-RAID.
     var waitingForUnlockService: Bool {
-        guard phase == .needsAccess, UnlockService.isInstalled, let since = lockedSince else { return false }
+        guard phase == .needsAccess, unlockServiceState.isRunning, let since = lockedSince else { return false }
         return Date().timeIntervalSince(since) < 15
+    }
+
+    func refreshUnlockServiceStatus(force: Bool = false) {
+        guard !checkingUnlockService else { return }
+        guard force || Date().timeIntervalSince(unlockServiceCheckedAt) >= 3 else { return }
+        checkingUnlockService = true
+        Task.detached(priority: .utility) {
+            let state = UnlockService.status()
+            await MainActor.run {
+                self.checkingUnlockService = false
+                self.unlockServiceCheckedAt = Date()
+                if self.unlockServiceState != state { self.unlockServiceState = state }
+            }
+        }
     }
     /// Worst health across connected units, for the menu bar icon (nil when none).
     @Published var menuHealth: Unit.Health?
-    /// Faster polling while the window is open; slower in the background.
-    var windowVisible = true {
+    /// Faster polling while the main window is actually on screen; slower in the background.
+    /// Driven by AppKit window/app presence notifications, not SwiftUI view lifetime.
+    var windowVisible = false {
         didSet {
+            guard windowVisible != oldValue else { return }
             rescheduleTimer()
-            // Window reopened after a quiet spell in the background: show fresh status.
-            if windowVisible && !oldValue, phase == .ready, Date().timeIntervalSince(lastUpdated ?? .distantPast) > 15 {
+            // Window became visible after a quiet spell in the background: show fresh status.
+            if windowVisible, started, phase == .ready, Date().timeIntervalSince(lastUpdated ?? .distantPast) > 15 {
                 refresh(quiet: true)
             }
         }
@@ -253,6 +363,7 @@ final class AppModel: ObservableObject {
         recentEvents = eventLog.load()
         watcher = DiskWatcher(onChange: { [weak self] in Task { @MainActor in self?.scheduleRefresh() } },
                               onEject: { [weak self] bsd in Task { @MainActor in self?.noteExternalEject(bsd) } })
+        refreshUnlockServiceStatus(force: true)
         refresh()
         rescheduleTimer()
     }
@@ -264,13 +375,11 @@ final class AppModel: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                if self.isWorking {
-                    if self.mounting { self.scheduleRefresh(after: 1) }
-                    return
-                }
+                if self.pausesRefresh { return }
                 // In the background keep polling even with nothing connected, to catch reconnects.
-                // .ejected skips the timer, so Mount Again would stay on "Mounting…" if its scan was missed.
-                guard self.phase == .ready || self.mounting || !self.windowVisible else { return }
+                // .ejected and .needsAccess skip the timer otherwise, so Mount Again or waking
+                // drives would stay up if their scan was missed.
+                guard self.phase == .ready || self.isMounting || self.isWaking || !self.windowVisible else { return }
                 if self.shouldSkipIdleCheck() { return }
                 self.refresh(quiet: true)
             }
@@ -361,11 +470,11 @@ final class AppModel: ObservableObject {
     private func trackActiveMember(_ units: [Unit]) {
         for u in units {
             let key = "activeMember." + u.id, swapKey = "memberSwap." + u.id
-            if u.caps.currentMode == 2, u.raid.volume(0).status == 0,
-               u.disks.presentPorts.filter({ $0.status == 0 }).count >= 2 {
+            if u.status.mode == 2, u.status.volume == .online,
+               u.disks.presentPorts.filter({ $0.state == .online }).count >= 2 {
                 UserDefaults.standard.removeObject(forKey: swapKey)   // back in sync: nothing to warn about
             }
-            guard let now = soleActiveMember(mode: u.caps.currentMode, volumeStatus: u.raid.volume(0).status, disks: u.disks) else { continue }
+            guard let now = soleActiveMember(u.status) else { continue }
             let previous = UserDefaults.standard.string(forKey: key)
             if isMemberSwap(previousSerial: previous, now: now, disks: u.disks) {
                 let old = u.disks.presentPorts.first { $0.serial == previous }
@@ -388,7 +497,7 @@ final class AppModel: ObservableObject {
     /// Manual rebuild: copy `source` onto the other bay (FIRMWARE.md "Rebuild"). Unmounts first;
     /// the G-RAID resets and reconnects, then copies by itself.
     func rebuild(unit: Unit, source: Int) {
-        isWorking = true
+        guard begin(.rebuilding) else { return }
         message = nil
         let unitName = self.name(of: unit)
         Task.detached {
@@ -396,10 +505,12 @@ final class AppModel: ObservableObject {
             do {
                 let dev = try Device(path: unit.path)
                 let (caps, raid, disks) = try fetchAll(dev)
+                let status = UnitStatus(caps: caps, raid: raid, disks: disks)
                 if let problem = controllerProblem(caps: caps, expectedID: unit.id) { throw ToolError(problem) }
-                if let problem = rebuildProblem(caps: caps, raid: raid, disks: disks, source: source) { throw ToolError(problem) }
+                if let problem = rebuildProblem(status, source: source) { throw ToolError(problem) }
                 switch try performModeChange(dev: dev, bsdNames: unit.bsdNames,
-                                             payload: rebuildPayload(source: source, name: caps.raidSetName, disks: disks)) {
+                                             payload: rebuildPayload(source: source, name: caps.raidSetName, disks: disks),
+                                             expecting: .rebuild(targetBay: 1 - source), expectedID: unit.id) {
                 case .accepted:
                     let report = rebuildReport(source: source, outcome: .accepted)
                     notice = Notice(.done, report.title, report.detail)
@@ -418,7 +529,7 @@ final class AppModel: ObservableObject {
             let reported = notice
             await MainActor.run {
                 self.message = reported
-                self.isWorking = false
+                self.end()
                 self.scheduleRefresh()
             }
         }
@@ -480,7 +591,7 @@ final class AppModel: ObservableObject {
             var drives = knownDrives[u.id] ?? [:]
             if knownDrives[u.id] == nil { _ = lastSeenDrive(unit: u.id, bay: 0); drives = knownDrives[u.id] ?? [:] }
             let before = drives
-            for p in u.disks.presentPorts where p.status != 3 && !p.model.isEmpty && !p.serial.isEmpty {
+            for p in u.disks.presentPorts where p.state != .missing && !p.model.isEmpty && !p.serial.isEmpty {
                 drives[String(p.index)] = KnownDrive(model: p.model, serial: p.serial, bytes: p.capacityBytes)
             }
             guard drives != before else { continue }
@@ -492,7 +603,7 @@ final class AppModel: ObservableObject {
     /// A refresh the user asked for: the button spins while it runs (at least half a second, so
     /// it registers), then shows a checkmark briefly.
     func refreshNow() {
-        guard !isWorking, userRefresh != .running else { return }
+        guard canStartOperation, userRefresh != .running else { return }
         userRefresh = .running
         userRefreshStarted = Date()
         refresh()
@@ -510,37 +621,47 @@ final class AppModel: ObservableObject {
     }
 
     func refresh(quiet: Bool = false) {
-        if isWorking {
-            // Mount Again stays on "Mounting…" until a scan finishes. Another operation holding
-            // the app skipped this pass; try again instead of leaving the label up.
-            if mounting { scheduleRefresh(after: 1) }
-            return
-        }
+        if pausesRefresh { return }
         // Coalesce: launch, the disk watcher and the timer can all ask at once.
         if scanning { rescanPending = true; return }
         scanning = true
         if !quiet && units.isEmpty { phase = .scanning }
         let skip = ejectedDisks
-        let firstReadAfterAccess = wakingDrives
-        let firstReadAfterMount = awaitingReadAfterMount
+        let firstReadAfterAccess = (activity == .waking)
+        let firstReadAfterMount = (activity == .mounting(.awaitingFirstRead))
+        let shouldCheckUnlock = lockedSince == nil || Date().timeIntervalSince(unlockServiceCheckedAt) >= 3
         Task.detached(priority: .userInitiated) {
             let result = Self.scan(skipping: skip)
             let counters = ioCounters(bsdNames: result.units.flatMap(\.bsdNames))
+            let unlockState = (!result.locked.isEmpty && shouldCheckUnlock) ? UnlockService.status() : nil
             await MainActor.run {
                 self.scanning = false
-                if firstReadAfterAccess { self.wakingDrives = false }
-                if firstReadAfterMount { self.awaitingReadAfterMount = false; self.mounting = false }
+                if let unlockState {
+                    self.unlockServiceCheckedAt = Date()
+                    if self.unlockServiceState != unlockState { self.unlockServiceState = unlockState }
+                }
+                if firstReadAfterAccess, case .waking = self.activity { self.end() }
+                if firstReadAfterMount, case .mounting(.awaitingFirstRead) = self.activity { self.end() }
                 self.countersAfterCheck = result.units.isEmpty ? nil : counters
                 self.idleSince = nil
                 defer { if self.rescanPending { self.rescanPending = false; self.refresh(quiet: true) } }
                 // A G-RAID that missed one read while its disk is still attached stays on screen
                 // with its last status, instead of vanishing (and closing its sheets) for a moment.
                 let glitched = self.record(scan: result)
-                let shown = result.units + self.units.filter { glitched.contains($0.id) }
+                // Keep the last good rebuild position if this scan's reads disagreed while still rebuilding.
+                let previousRebuild = Dictionary(uniqueKeysWithValues: self.units.compactMap { u in u.rebuild.map { (u.id, $0) } })
+                let freshUnits = result.units.map { u -> Unit in
+                    guard u.rebuild == nil, u.status.mode == 2, u.status.volume.isRebuilding,
+                          let lastGood = previousRebuild[u.id] else { return u }
+                    var copy = u
+                    copy.rebuild = lastGood
+                    return copy
+                }
+                let shown = freshUnits + self.units.filter { glitched.contains($0.id) }
                 self.units = shown
-                self.rememberDrives(result.units)
-                self.trackRebuilds(result.units)
-                self.trackActiveMember(result.units)
+                self.rememberDrives(freshUnits)
+                self.trackRebuilds(freshUnits)
+                self.trackActiveMember(freshUnits)
                 self.lockedDisks = result.locked
                 self.usbGRAIDs = result.usb
                 if self.selectedID == nil || !shown.contains(where: { $0.id == self.selectedID }) {
@@ -559,7 +680,7 @@ final class AppModel: ObservableObject {
                 if !shown.isEmpty { self.phase = .ready }
                 else if noFullDiskAccess { self.phase = .needsFullDiskAccess }
                 else if !result.locked.isEmpty { self.phase = .needsAccess }
-                else if !self.ejectedDisks.isEmpty || self.mounting { self.phase = .ejected }
+                else if !self.ejectedDisks.isEmpty || self.isMounting { self.phase = .ejected }
                 else if !result.usb.isEmpty { self.phase = .noDevice }
                 else if !result.thunderbolt.isEmpty { self.phase = .startingUp }
                 else { self.phase = .noDevice }
@@ -595,15 +716,15 @@ final class AppModel: ObservableObject {
         for c in candidateDisks() where !ejected.contains(c.bsdName) {
             guard access(c.rawPath, R_OK) == 0 else { locked.append(c.bsdName); continue }
             let dev: Device
-            let st: UInt8
+            let id: CommandResult
             do {
                 dev = try Device(path: c.rawPath)
-                st = try dev.execute(.identify).0
+                id = try dev.execute(.identify)
             } catch {
                 if (error as? DeviceOpenError)?.needsFullDiskAccess == true { blocked.append(c.bsdName) }
                 continue
             }
-            guard st == 0x00 || st == 0x20 else { continue }
+            guard id.ok else { continue }
             // One more try before giving up on this pass: a single failed read is usually a
             // controller that was busy for a moment.
             var status = try? fetchAll(dev)
@@ -624,7 +745,7 @@ final class AppModel: ObservableObject {
                                 caps: caps, raid: raid, disks: disks)
                 unit.partitions = partitions(onWholeDisk: c.bsdName)
                 // Only while a RAID 1 copy runs or is paused: 16 one-byte reads of controller RAM.
-                if caps.currentMode == 2, [2, 8].contains(raid.volume(0).status) {
+                if unit.status.mode == 2, unit.status.volume.isRebuilding {
                     unit.rebuild = readRebuildPosition(dev: dev, caps: caps)
                 }
                 units[caps.uniqueID] = unit
@@ -654,11 +775,12 @@ final class AppModel: ObservableObject {
     /// One administrator prompt: the bundled helper identifies G-RAID disks as root and makes
     /// only those readable by this user until they disconnect.
     func requestAccess() {
+        guard begin(.requestingAccess) else { return }
         guard let helper = Bundle.main.url(forAuxiliaryExecutable: "graidctl")?.path else {
+            end()
             message = Notice(.problem, "The graidctl helper is missing from the app", "Reinstall G-RAID Utility to fix it.")
             return
         }
-        isWorking = true
         let esc = helper.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         let script = "do shell script (quoted form of \"\(esc)\") & \" grant-access --uid \(getuid())\" with prompt \"G-RAID Utility needs to read the G-RAID's control sectors.\" with administrator privileges"
         Task.detached {
@@ -684,8 +806,7 @@ final class AppModel: ObservableObject {
             let reported = failure
             let ok = granted
             await MainActor.run {
-                self.isWorking = false
-                self.wakingDrives = ok
+                if ok { self.advance(to: .waking) } else { self.end() }
                 if let f = reported { self.message = Notice(.problem, "Access wasn't granted", f) }
                 self.refresh()
             }
@@ -708,10 +829,8 @@ final class AppModel: ObservableObject {
 
     /// Unmount every volume, then eject. If something is using a volume, say which app.
     func eject(_ unit: Unit) {
-        isWorking = true
+        guard begin(.ejecting) else { return }
         message = nil
-        suggestDiskUtility = false
-        revealVolumeURLs = []
         ejectedVolumes[unit.id] = unit.volumes.map(\.bsd)   // volumes only: system partitions are never remounted
         Task { @MainActor in
             for bsd in unit.bsdNames {
@@ -736,7 +855,7 @@ final class AppModel: ObservableObject {
                     message = Notice(.problem, "The G-RAID couldn't be ejected", apps.isEmpty
                         ? "\(why)."
                         : "It's in use by \(ListFormatter.localizedString(byJoining: apps)). Quit or close files there and try again.")
-                    isWorking = false
+                    end()
                     return
                 }
                 if let why = await DiskOps.eject(bsd) {
@@ -745,7 +864,7 @@ final class AppModel: ObservableObject {
             }
             log([GRAIDEvent(unitID: unit.id, unitName: name(of: unit), category: .connection, severity: .info,
                             title: "Ejected", detail: unit.volumes.map(\.name).joined(separator: ", "))])
-            isWorking = false
+            end()
             units.removeAll { $0.id == unit.id }
             phase = units.isEmpty ? .ejected : .ready
         }
@@ -753,19 +872,17 @@ final class AppModel: ObservableObject {
 
     /// Times random reads to tell whether the drives are spinning (works while ejected too).
     func checkSpinState() {
+        guard begin(.spinCheck) else { return }
         let path: String?
         if phase == .ejected, let bsd = ejectedDisks.sorted().first { path = "/dev/r" + bsd }
         else { path = selected?.path }
-        guard let path else { return }
-        isWorking = true
-        suggestDiskUtility = false
-        revealVolumeURLs = []
+        guard let path else { end(); return }
         message = Notice(.info, "Checking whether the drives are spinning…")
         Task.detached {
             let notice: Notice
             do { notice = Notice(.info, describeSpinState(try measureReadLatency(path: path))) }
             catch { notice = Notice(.problem, "Couldn't check whether the drives are spinning", "\(error)") }
-            await MainActor.run { self.message = notice; self.isWorking = false }
+            await MainActor.run { self.message = notice; self.end() }
         }
     }
 
@@ -773,11 +890,8 @@ final class AppModel: ObservableObject {
     /// they no longer exist (APFS containers can be torn down by the eject), mount the whole disk
     /// and unmount any system partition (EFI and so on) that came up with it.
     func mountAgain() {
-        isWorking = true
-        mounting = true
+        guard begin(.mounting(.running)) else { return }
         message = nil
-        suggestDiskUtility = false
-        revealVolumeURLs = []
         let disks = ejectedDisks
         let remembered = ejectedVolumes.values.flatMap { $0 }.filter { vol in
             disks.contains { vol == $0 || vol.hasPrefix($0 + "s") }
@@ -806,15 +920,14 @@ final class AppModel: ObservableObject {
             }
             ejectedVolumes = [:]
             ejectedDisks = []
-            isWorking = false
             if let f = failure {
-                mounting = false
+                end()
                 message = Notice(.problem, "The G-RAID couldn't be mounted", f)
             } else {
                 // The mount is done, but the screen changes only after the next status read,
                 // which waits for the drives to spin up (one after the other, ~14 s each).
                 // Keep "Mounting…" up until that read comes back.
-                awaitingReadAfterMount = true
+                advance(to: .mounting(.awaitingFirstRead))
             }
             scheduleRefresh(after: 1)
         }
@@ -822,10 +935,8 @@ final class AppModel: ObservableObject {
 
     /// Mount one partition (a volume, or a system partition such as EFI when asked for).
     func mount(_ p: Partition) {
-        isWorking = true
+        guard begin(.partitionOp) else { return }
         message = nil
-        suggestDiskUtility = false
-        revealVolumeURLs = []
         Task { @MainActor in
             // System partitions (EFI and similar) mount read-only unless turned off in Settings,
             // so macOS doesn't write its index folders onto them.
@@ -837,17 +948,15 @@ final class AppModel: ObservableObject {
                 if why == "" { why = nil }   // cancelled the password prompt: say nothing
             }
             if let why { message = Notice(.problem, "\(p.name) couldn't be mounted", why) }
-            isWorking = false
+            end()
             scheduleRefresh(after: 0.5)
         }
     }
 
     /// Unmount one partition, leaving the rest of the G-RAID mounted.
     func unmount(_ p: Partition) {
-        isWorking = true
+        guard begin(.partitionOp) else { return }
         message = nil
-        suggestDiskUtility = false
-        revealVolumeURLs = []
         Task { @MainActor in
             var result = await DiskOps.unmount(p.bsd)
             if result == DiskOps.notPermittedText {
@@ -862,7 +971,7 @@ final class AppModel: ObservableObject {
                     ? why
                     : "It's in use by \(ListFormatter.localizedString(byJoining: apps)). Quit or close files there and try again.")
             }
-            isWorking = false
+            end()
             scheduleRefresh(after: 0.5)
         }
     }
@@ -870,22 +979,18 @@ final class AppModel: ObservableObject {
     /// Returns false, doing nothing, while another operation is running.
     @discardableResult
     func changeMode(unit: Unit, mode: TargetMode, name: String, volume: VolumeChoice? = nil) -> Bool {
-        guard !isWorking else { return false }
-        isWorking = true
+        guard begin(.changingMode) else { return false }
         message = nil
-        suggestDiskUtility = false
-        revealVolumeURLs = []
         let unitName = self.name(of: unit)
         let knownIDs = Set(self.units.map(\.id))
         let expectedDiskCount = unit.disks.presentPorts.count
         Task.detached {
             var notice: Notice?
-            var succeeded = false
             var waitPlan: PendingVolumePlan?
             do {
                 let dev = try Device(path: unit.path)
-                let (st, _) = try dev.execute(.identify)
-                guard st == 0x00 || st == 0x20 else { throw ToolError("The G-RAID did not respond (\(ackText(st))).") }
+                let id = try dev.execute(.identify)
+                guard id.ok else { throw ToolError("The G-RAID did not respond (\(id.ack.text)).") }
                 let (caps, _, disks) = try fetchAll(dev)
                 if let problem = controllerProblem(caps: caps, expectedID: unit.id) { throw ToolError(problem) }
                 if let problem = modeChangeProblem(mode: mode, name: name, disks: disks) { throw ToolError(problem) }
@@ -893,7 +998,9 @@ final class AppModel: ObservableObject {
                     throw ToolError(problem)
                 }
                 let payload = modeChangePayload(mode: mode, name: name, disks: disks)
-                switch try performModeChange(dev: dev, bsdNames: unit.bsdNames, payload: payload) {
+                switch try performModeChange(dev: dev, bsdNames: unit.bsdNames,
+                                             payload: payload,
+                                             expecting: .modeChange(mode: mode, name: name), expectedID: unit.id) {
                 case .accepted:
                     if let volume {
                         waitPlan = PendingVolumePlan(
@@ -907,12 +1014,14 @@ final class AppModel: ObservableObject {
                         )
                     } else {
                         notice = Notice(.done, "Switched to \(mode.label)",
-                                        "The G-RAID reconnects in a few seconds. macOS may show an “initialize” prompt — choosing Ignore keeps the disk blank. Then create a volume on it in Disk Utility.")
+                                        "The G-RAID reconnects in a few seconds. macOS may show an “initialize” prompt — choosing Ignore keeps the disk blank. Then create a volume on it in Disk Utility.",
+                                        action: .openDiskUtility)
                     }
                 case .noAck:
-                    notice = Notice(.info, "The G-RAID is switching to \(mode.label)", "Wait about 30 seconds for it to reconnect, then create a volume on it in Disk Utility.")
+                    notice = Notice(.info, "The G-RAID is switching to \(mode.label)",
+                                    "Wait about 30 seconds for it to reconnect, then create a volume on it in Disk Utility.",
+                                    action: .openDiskUtility)
                 }
-                succeeded = true
                 let event = GRAIDEvent(unitID: unit.id, unitName: unitName, category: .config, severity: .info,
                                        title: "RAID mode change sent", detail: "\(unit.currentTarget?.label ?? modeText(unit.caps.currentMode)) → \(mode.label), named “\(name)”")
                 await MainActor.run { self.log([event]) }
@@ -920,15 +1029,13 @@ final class AppModel: ObservableObject {
                 notice = Notice(.problem, "The mode wasn't changed", "\(error)")
             }
             let reported = notice
-            let ok = succeeded
             let plan = waitPlan
             await MainActor.run {
                 if let plan {
                     self.beginVolumeWait(plan)
                 } else {
                     self.message = reported
-                    self.suggestDiskUtility = ok
-                    self.isWorking = false
+                    self.end()
                     self.scheduleRefresh()
                 }
             }
@@ -964,6 +1071,7 @@ final class DiskWatcher {
             }
             return nil   // approve
         }, ctx)
-        DASessionScheduleWithRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+        // Common modes so disk events and eject approvals don't stall behind modal alerts or save panels.
+        DASessionScheduleWithRunLoop(session, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
     }
 }

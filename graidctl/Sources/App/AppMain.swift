@@ -19,13 +19,13 @@ struct GRAIDUtilityApp: App {
             CommandMenu("Device") {
                 Button("Refresh") { model.refreshNow() }
                     .keyboardShortcut("r")
-                    .disabled(model.isWorking)
+                    .disabled(!model.canStartOperation)
                 Divider()
                 Button("Eject") { if let u = model.selected { model.eject(u) } }
                     .keyboardShortcut("e")
-                    .disabled(model.isWorking || model.phase != .ready || !(model.selected?.hasMountedPartitions ?? false))
+                    .disabled(!model.canStartOperation || model.phase != .ready || !(model.selected?.hasMountedPartitions ?? false))
                 Button("Mount Again") { model.mountAgain() }
-                    .disabled(model.isWorking || model.phase != .ejected)
+                    .disabled(!model.canStartOperation || model.phase != .ejected)
                 Menu("Partitions") {
                     if let u = model.selected, model.phase == .ready, !u.partitions.isEmpty {
                         ForEach(u.partitions) { p in
@@ -42,12 +42,12 @@ struct GRAIDUtilityApp: App {
                         Text("No partitions")
                     }
                 }
-                .disabled(model.isWorking || model.phase != .ready)
+                .disabled(!model.canStartOperation || model.phase != .ready)
                 Button("Check Drive Spin State") { model.checkSpinState() }
-                    .disabled(model.isWorking || !(model.phase == .ready || model.phase == .ejected))
+                    .disabled(!model.canStartOperation || !(model.phase == .ready || model.phase == .ejected))
                 Divider()
                 Button("Speed Test…") { if let u = model.selected { model.startSpeedTest(u) } }
-                    .disabled(model.phase != .ready || (model.selected?.writableVolumes.isEmpty ?? true))
+                    .disabled(!model.canStartOperation || model.speedTest != nil || model.phase != .ready || (model.selected?.writableVolumes.isEmpty ?? true))
                 Button("Export Health Report…") { if let u = model.selected { HealthReport.export(unit: u, events: model.recentEvents) } }
                     .keyboardShortcut("e", modifiers: [.command, .shift])
                     .disabled(model.phase != .ready)
@@ -94,6 +94,8 @@ struct HistoryCommand: Commands {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var showingQuitAlert = false
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         Pref.register()
         SetupState.skipForExistingUsers()
@@ -112,8 +114,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @MainActor
     @objc func handleQuit(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
-        if SetupState.quitCameFromSystemSettings(event), !SetupState.openAgainAfterExit() {
+        if SetupState.quitCameFromSystemSettings(event),
+           AppModel.shared.activity.quitProtection == nil,
+           !SetupState.openAgainAfterExit() {
             let alert = NSAlert()
             alert.messageText = "G-RAID Utility couldn't reopen itself"
             alert.informativeText = "Full Disk Access applies the next time it starts. Open G-RAID Utility again from the Applications folder."
@@ -122,8 +127,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 
+    @MainActor
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let reason = AppModel.shared.activity.quitProtection else { return .terminateNow }
+        guard !showingQuitAlert else { return .terminateCancel }
+        showingQuitAlert = true
+        defer { showingQuitAlert = false }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = reason.title
+        alert.informativeText = reason.detail
+        if reason.allowQuitAnyway {
+            alert.addButton(withTitle: "Keep Waiting")
+            alert.addButton(withTitle: "Quit Anyway")
+        } else {
+            alert.addButton(withTitle: "OK")
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        if reason.allowQuitAnyway && response == .alertSecondButtonReturn {
+            // Re-check after the modal loop: volume creation may have begun while the alert was up.
+            if let current = AppModel.shared.activity.quitProtection, !current.allowQuitAnyway {
+                let followUp = NSAlert()
+                followUp.alertStyle = .warning
+                followUp.messageText = current.title
+                followUp.informativeText = current.detail
+                followUp.addButton(withTitle: "OK")
+                followUp.runModal()
+                return .terminateCancel
+            }
+            AppModel.shared.reconnectTask?.cancel()
+            return .terminateNow
+        }
+        return .terminateCancel
+    }
+
     /// With background monitoring on, closing the window keeps the app running in the menu bar.
+    /// Stay open while busy too, so closing the window doesn't drop an active operation.
+    @MainActor
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        !Pref.monitor
+        !Pref.monitor && !AppModel.shared.isBusy
     }
 }

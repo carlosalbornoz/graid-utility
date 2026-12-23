@@ -31,13 +31,15 @@ func openDiskUtility() {
     NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Disk Utility.app"))
 }
 
-func diskStatusColor(_ s: UInt8) -> Color {
-    switch s {
-    case 0, 9: return .green
-    case 1, 4, 6, 7, 0xA, 0xB, 0xC, 0x11, 0x1B: return .orange
-    default: return .red
+func diskStatusColor(_ state: DiskState) -> Color {
+    switch state.tone {
+    case .ok: return .green
+    case .warning: return .orange
+    case .problem: return .red
     }
 }
+
+func diskStatusColor(_ s: UInt8) -> Color { diskStatusColor(DiskState(raw: s)) }
 
 // MARK: - Surfaces
 
@@ -151,8 +153,8 @@ struct ContentView: View {
             }
             if let notice = model.message {
                 NoticeBar(notice: notice,
-                          action: noticeAction,
-                          dismiss: dismissNotice)
+                          action: noticeAction(for: notice),
+                          dismiss: { model.message = nil })
                 Divider()
             }
             Group {
@@ -186,43 +188,31 @@ struct ContentView: View {
         .navigationSubtitle(subtitle)
         .toolbar { MainToolbar(model: model) }
         .onAppear {
-            model.windowVisible = true
             NSApp.setActivationPolicy(.regular)
         }
         .onDisappear {
-            model.windowVisible = false
             // With background monitoring on, live in the menu bar without a Dock icon.
             if Pref.monitor { NSApp.setActivationPolicy(.accessory) }
         }
+        .background(MainWindowPresenceObserver { model.windowVisible = $0 })
         .sheet(isPresented: Binding(get: { model.speedTest != nil }, set: { if !$0 { model.speedTest = nil } })) {
-            if let test = model.speedTest { SpeedTestSheet(test: test) { model.speedTest = nil } }
+            if let test = model.speedTest { SpeedTestSheet(test: test, canStart: model.canStartOperation) { model.speedTest = nil } }
         }
     }
 
-    /// Action button for the notice bar: cancelling a reconnect wait takes precedence over
-    /// revealing created volumes, which takes precedence over opening Disk Utility.
-    private var noticeAction: (String, () -> Void)? {
-        if model.waitingForReconnect {
+    private func noticeAction(for notice: Notice) -> (String, () -> Void)? {
+        switch notice.action {
+        case .none:
+            return nil
+        case .cancelWait:
+            guard case .waitingForReconnect = model.activity else { return nil }
             return ("Cancel", { model.cancelWait() })
-        }
-        if !model.revealVolumeURLs.isEmpty {
-            let urls = model.revealVolumeURLs
+        case .reveal(let urls):
+            guard !urls.isEmpty else { return nil }
             return ("Reveal in Finder", { NSWorkspace.shared.activateFileViewerSelecting(urls) })
-        }
-        if model.suggestDiskUtility {
+        case .openDiskUtility:
             return ("Open Disk Utility", { openDiskUtility() })
         }
-        return nil
-    }
-
-    private func dismissNotice() {
-        if model.waitingForReconnect {
-            model.cancelWait()
-            return
-        }
-        model.message = nil
-        model.suggestDiskUtility = false
-        model.revealVolumeURLs = []
     }
 
     /// The connection while a G-RAID is shown; otherwise what the app is doing.
@@ -235,10 +225,84 @@ struct ContentView: View {
             return s
         case .scanning: return "Looking for a G-RAID…"
         case .needsFullDiskAccess: return "G-RAID found · Needs Full Disk Access"
-        case .needsAccess: return model.waitingForUnlockService ? "G-RAID found · Unlocking…" : model.wakingDrives ? "G-RAID found · Waking the drives…" : "G-RAID found · Waiting for access"
+        case .needsAccess: return model.waitingForUnlockService ? "G-RAID found · Unlocking…" : model.isWaking ? "G-RAID found · Waking the drives…" : "G-RAID found · Waiting for access"
         case .noDevice: return model.usbGRAIDs.isEmpty ? "No G-RAID detected · Waiting for connection…" : "G-RAID connected over USB"
         case .startingUp: return model.startingUpTooLong ? "G-RAID found · Disk hasn't appeared" : "G-RAID found · Starting up…"
         case .ejected: return "Ejected · Safe to unplug"
+        }
+    }
+}
+
+/// Reports whether the hosting NSWindow is actually visible on screen (not closed,
+/// miniaturized, occluded or hidden with the app) so background polling and drive sleep
+/// work reliably.
+private struct MainWindowPresenceObserver: NSViewRepresentable {
+    let onChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.onChange = onChange
+        return view
+    }
+
+    func updateNSView(_ nsView: ObserverView, context: Context) {
+        nsView.onChange = onChange
+    }
+
+    final class ObserverView: NSView {
+        var onChange: ((Bool) -> Void)?
+        private weak var observedWindow: NSWindow?
+        private var closing = false
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window === observedWindow { return }
+            NotificationCenter.default.removeObserver(self)
+            observedWindow = window
+            closing = false
+            guard let window else {
+                onChange?(false)
+                return
+            }
+            let nc = NotificationCenter.default
+            nc.addObserver(self, selector: #selector(updateVisibility), name: NSWindow.didChangeOcclusionStateNotification, object: window)
+            nc.addObserver(self, selector: #selector(windowNotVisible), name: NSWindow.didMiniaturizeNotification, object: window)
+            nc.addObserver(self, selector: #selector(updateVisibility), name: NSWindow.didDeminiaturizeNotification, object: window)
+            nc.addObserver(self, selector: #selector(windowWillClose), name: NSWindow.willCloseNotification, object: window)
+            if let app = NSApp {
+                nc.addObserver(self, selector: #selector(windowNotVisible), name: NSApplication.didHideNotification, object: app)
+                nc.addObserver(self, selector: #selector(updateVisibility), name: NSApplication.didUnhideNotification, object: app)
+            }
+            updateVisibility()
+        }
+
+        @objc private func updateVisibility() {
+            guard !closing, let window = observedWindow else {
+                onChange?(false)
+                return
+            }
+            let visible = window.isVisible
+                && !window.isMiniaturized
+                && !(NSApp?.isHidden ?? false)
+                && window.occlusionState.contains(.visible)
+            onChange?(visible)
+        }
+
+        @objc private func windowWillClose() {
+            closing = true
+            onChange?(false)
+            // Clear once the close turn finishes so a reused SwiftUI window reports visible again on reopen.
+            DispatchQueue.main.async { [weak self] in self?.closing = false }
+        }
+
+        @objc private func windowNotVisible() {
+            onChange?(false)
         }
     }
 }
@@ -257,15 +321,15 @@ struct MainToolbar: ToolbarContent {
                 .help("Choose which G-RAID to show")
             }
             if model.phase == .ready && !model.lockedDisks.isEmpty {
-                Button("Allow Access…") { model.requestAccess() }.disabled(model.isWorking)
+                Button("Allow Access…") { model.requestAccess() }.disabled(!model.canStartOperation)
             }
             if model.phase == .ready, let u = model.selected, u.hasMountedPartitions {
                 Button { model.eject(u) } label: { Label("Eject", systemImage: "eject") }
-                    .help("Eject (⌘E)").disabled(model.isWorking)
+                    .help("Eject (⌘E)").disabled(!model.canStartOperation)
             }
             // While busy, the spinner takes Refresh's place so the glass pill keeps its size.
             Button { model.refreshNow() } label: {
-                if model.isWorking {
+                if model.isBusy {
                     ProgressView().controlSize(.small).frame(width: 16, height: 16)
                 } else {
                     switch model.userRefresh {
@@ -280,8 +344,8 @@ struct MainToolbar: ToolbarContent {
                 }
             }
             .animation(.easeOut(duration: 0.2), value: model.userRefresh)
-            .help(model.isWorking ? "Working…" : model.userRefresh == .running ? "Refreshing…" : "Refresh (⌘R)")
-            .disabled(model.isWorking)
+            .help(model.isBusy ? "Working…" : model.userRefresh == .running ? "Refreshing…" : "Refresh (⌘R)")
+            .disabled(!model.canStartOperation)
         }
         trailingMargin
     }
@@ -421,7 +485,7 @@ struct OverviewPanel: View {
                 Label(p.name, systemImage: "externaldrive").font(.callout.weight(.medium))
                 Text("Not mounted").font(.callout).foregroundStyle(.secondary)
                 Spacer()
-                if p.mountable { Button("Mount") { model.mount(p) }.disabled(model.isWorking) }
+                if p.mountable { Button("Mount") { model.mount(p) }.disabled(!model.canStartOperation) }
             }
         } else {
             HStack {
@@ -438,9 +502,10 @@ struct OverviewPanel: View {
             Menu {
                 ForEach(writable, id: \.url) { v in Button(v.name) { model.startSpeedTest(unit, volume: v) } }
             } label: { Label("Speed Test", systemImage: "speedometer").frame(maxWidth: .infinity) }
+                .disabled(!model.canStartOperation)
         } else {
             Button { model.startSpeedTest(unit) } label: { Label("Speed Test", systemImage: "speedometer").frame(maxWidth: .infinity) }
-                .disabled(writable.isEmpty)
+                .disabled(writable.isEmpty || !model.canStartOperation)
                 .help(writable.isEmpty ? "Mount a volume that can be written to first" : "Write and read a temporary file to measure speed")
         }
     }
@@ -463,8 +528,7 @@ struct OverviewPanel: View {
 
     private var disksText: String {
         let present = unit.disks.presentPorts
-        // Working drives: Online, Spare, and ones still answering while failing, verifying or migrating.
-        let ok = present.filter { [0, 7, 9, 0xB, 0xC, 0x1B].contains($0.status) }.count
+        let ok = present.filter(\.state.countsAsOnline).count
         return "\(ok) of \(max(2, present.count)) online"
     }
 
@@ -496,7 +560,7 @@ struct ArrayTab: View {
                 Spacer(minLength: 16)
                 Button("Change RAID Mode…") { openSheet(nil) }
                     .controlSize(.large)
-                    .disabled(blocker != nil || model.isWorking)
+                    .disabled(blocker != nil || !model.canStartOperation)
                     .help("Choose Individual, RAID 0 or RAID 1. Erases both disks.")
                     .overlay {
                         // A disabled button ignores the mouse, so the reason lives on a layer over
@@ -541,6 +605,7 @@ struct ArrayTab: View {
             ChangeModeSheet(unit: unit, preview: sheet.choice.map { (1, $0, false, true, .apfs) }) { mode, name, volume in
                 if model.changeMode(unit: unit, mode: mode, name: name, volume: volume) { sheet.open = false }
             } cancel: { sheet.open = false }
+            .environmentObject(model)
             // A new unit means a new sheet: nothing confirmed for the old one carries over.
             .id(unit.id)
         }
@@ -587,15 +652,7 @@ struct ArrayTab: View {
         }
     }
 
-    private var blocker: String? {
-        if !unit.model.canChangeMode { return "Mode changes are turned off for this unrecognised model." }
-        if unit.isBusy {
-            if let b = unit.replaceStep?.bay { return "You can change the RAID mode once the copy onto Bay \(b + 1) finishes." }
-            return "You can change the RAID mode once the G-RAID finishes what it's doing (\(unit.statusText.lowercased()))."
-        }
-        if unit.disks.presentPorts.isEmpty { return "Insert disks to set up the array." }
-        return nil
-    }
+    private var blocker: String? { unit.modeChangeBlocker }
 }
 
 enum BlockFill { case filled(Color), outline(Color), none }
@@ -742,7 +799,7 @@ struct DriveBay: View {
                     .popover(isPresented: $popup.open, arrowEdge: .trailing) { details }
                 if let note {
                     Label { Text(note.text).fixedSize(horizontal: false, vertical: true) } icon: {
-                        SpinningSymbol(name: note.symbol, spinning: port?.status == 1 && unit.isActive).foregroundStyle(note.color)
+                        SpinningSymbol(name: note.symbol, spinning: port?.state == .rebuilding && unit.isActive).foregroundStyle(note.color)
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -756,7 +813,7 @@ struct DriveBay: View {
 
     private var circleColor: Color {
         guard let p = port else { return lastSeen == nil ? Color.secondary.opacity(0.45) : .red }
-        return diskStatusColor(p.status)
+        return diskStatusColor(p.state)
     }
 
     // MARK: Facts
@@ -769,19 +826,19 @@ struct DriveBay: View {
     }
 
     /// No drive is answering in this bay: empty, or a member the controller lost.
-    private var isAbsent: Bool { port == nil || port?.status == 3 }
-    private var isFailed: Bool { port.map { $0.status == 8 } ?? false }
+    private var isAbsent: Bool { port == nil || port?.state == .missing }
+    private var isFailed: Bool { port?.state == .failed }
 
-    private var statusText: String { port.map { diskStatusDisplay($0.status) } ?? (lastSeen == nil ? "Empty" : "Missing") }
+    private var statusText: String { port?.state.displayText ?? (lastSeen == nil ? "Empty" : "Missing") }
 
     /// This bay is receiving a rebuild whose position is known: the card shows the progress.
     private var copyProgress: RebuildPosition? {
-        guard let p = port, p.status == 1 || p.status == 0x11 else { return nil }
+        guard let p = port, p.state.receivingCopy else { return nil }
         return unit.rebuild
     }
-    private var statusColor: Color { port.map { diskStatusColor($0.status) } ?? (lastSeen == nil ? .secondary : .red) }
+    private var statusColor: Color { port.map { diskStatusColor($0.state) } ?? (lastSeen == nil ? .secondary : .red) }
 
-    private var sizes: [Double] { unit.disks.presentPorts.filter { $0.status != 3 }.map(\.capacityBytes) }
+    private var sizes: [Double] { unit.disks.presentPorts.filter { $0.state != .missing }.map(\.capacityBytes) }
 
     private var sizeText: String {
         guard let id = identity else { return "" }
@@ -789,10 +846,10 @@ struct DriveBay: View {
     }
 
     private var role: String? {
-        if port?.status == 9 { return "Spare" }
-        if port?.status == 0xA { return "Not in the array" }
+        if port?.state == .spare { return "Spare" }
+        if port?.state == .notParticipating { return "Not in the array" }
         guard identity != nil else { return nil }
-        let n = max(2, unit.disks.presentPorts.filter { $0.status != 9 }.count)
+        let n = max(2, unit.disks.presentPorts.filter { $0.state != .spare }.count)
         let was = isAbsent ? "Was " : ""
         switch unit.currentTarget {
         case .raid0?: return "\(was)\(was.isEmpty ? "Disk" : "disk") \(bay + 1) of \(n) · RAID 0"
@@ -808,14 +865,14 @@ struct DriveBay: View {
     private var note: (text: String, symbol: String, color: Color)? {
         let mode = unit.currentTarget
         if let p = port, mode == .raid1 {
-            let degraded = unit.raid.volume(0).status == 1
-            switch p.status {
-            case 4:
+            let degraded = unit.volumeStatus == .degraded
+            switch p.state {
+            case .blank:
                 // Short under the card; the full explanation is in the drive's details.
                 return (degraded ? "Set aside, not erased. May hold newer changes." : "Set aside, not erased.", "info.circle", .orange)
-            case 6:
+            case .rejected:
                 return ("Checking this drive…", "hourglass", .secondary)
-            case 5:
+            case .idMismatch:
                 return ("This drive is from another set. The G-RAID erases it for the copy, which starts by itself.", "exclamationmark.triangle.fill", .orange)
             default: break
             }
@@ -838,8 +895,8 @@ struct DriveBay: View {
                     : ("Replace this drive. Its files can't be read.", "exclamationmark.triangle.fill", .red)
             }
         }
-        if port?.status == 7 { return ("Expected to fail soon. Back up, then replace it.", "exclamationmark.triangle.fill", .orange) }
-        if port?.status == 1 && copyProgress == nil {
+        if port?.state == .predictiveFailure { return ("Expected to fail soon. Back up, then replace it.", "exclamationmark.triangle.fill", .orange) }
+        if port?.state == .rebuilding && copyProgress == nil {
             return ("Receiving the copy. Leave it connected.", "arrow.triangle.2.circlepath", .orange)
         }
         if let p = port, mode == .raid0 || mode == .raid1, disksMismatched(sizes), let lo = sizes.min() {
@@ -921,7 +978,7 @@ struct DriveBay: View {
                         // No dot: the bay number beside the card already shows the colour. The
                         // word takes it too, except for a normal Online.
                         Text(statusText).font(.caption.weight(.medium))
-                            .foregroundStyle(port?.status == 0 ? Color.primary : statusColor)
+                            .foregroundStyle(port?.state == .online ? Color.primary : statusColor)
                         if let role { Text(role).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                     }
                 }
@@ -981,7 +1038,7 @@ struct DriveBay: View {
                 }
                 .font(.callout)
             }
-            if let p = port, let full = diskStatusExplanation(p.status, degradedRAID1: unit.raid.volume(0).status == 1) {
+            if let p = port, let full = p.state.explanation(degradedRAID1: unit.volumeStatus == .degraded) {
                 Text(full).font(.callout).fixedSize(horizontal: false, vertical: true)
             } else if let note {
                 Text(note.text).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -1131,9 +1188,9 @@ struct VolumesTab: View {
             Spacer(minLength: 8)
             if let url = v.mountURL {
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                Button("Unmount") { model.unmount(v) }.disabled(model.isWorking)
+                Button("Unmount") { model.unmount(v) }.disabled(!model.canStartOperation)
             } else if v.mountable {
-                Button("Mount") { model.mount(v) }.disabled(model.isWorking)
+                Button("Mount") { model.mount(v) }.disabled(!model.canStartOperation)
             }
         }
     }
@@ -1174,9 +1231,9 @@ struct VolumesTab: View {
                             Text(otherDetail(p)).foregroundStyle(.secondary).lineLimit(1)
                             Spacer()
                             if p.isMounted {
-                                Button("Unmount") { model.unmount(p) }.buttonStyle(.link).disabled(model.isWorking)
+                                Button("Unmount") { model.unmount(p) }.buttonStyle(.link).disabled(!model.canStartOperation)
                             } else if p.mountable {
-                                Button("Mount…") { model.mount(p) }.buttonStyle(.link).disabled(model.isWorking)
+                                Button("Mount…") { model.mount(p) }.buttonStyle(.link).disabled(!model.canStartOperation)
                                     .help("Asks for an administrator password if macOS requires one")
                             }
                         }
@@ -1314,7 +1371,7 @@ struct ActivityTab: View {
     /// The last measured speed on this unit, or a way to measure it.
     @ViewBuilder private var speedTest: some View {
         let last = model.lastSpeedTest(unit)
-        let canRun = !unit.writableVolumes.isEmpty && !model.isWorking
+        let canRun = !unit.writableVolumes.isEmpty && model.canStartOperation
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -1443,15 +1500,23 @@ struct EventRow: View {
 
 // MARK: - Messages
 
-/// A message shown in the bar under the toolbar: a short title, an optional sentence, and a tone
-/// that picks the icon.
+enum NoticeAction: Equatable {
+    case none
+    case cancelWait
+    case reveal([URL])
+    case openDiskUtility
+}
+
+/// A message shown in the bar under the toolbar: a short title, an optional sentence, a tone
+/// that picks the icon, and an optional action button.
 struct Notice: Equatable {
     enum Tone { case done, problem, info }
     let tone: Tone
     let title: String
     let detail: String?
-    init(_ tone: Tone, _ title: String, _ detail: String? = nil) {
-        self.tone = tone; self.title = title; self.detail = detail
+    let action: NoticeAction
+    init(_ tone: Tone, _ title: String, _ detail: String? = nil, action: NoticeAction = .none) {
+        self.tone = tone; self.title = title; self.detail = detail; self.action = action
     }
 }
 
@@ -1460,7 +1525,8 @@ struct Notice: Equatable {
 struct NoticeBar: View {
     let notice: Notice
     var action: (String, () -> Void)? = nil
-    let dismiss: () -> Void
+    var actionDisabled = false
+    var dismiss: (() -> Void)? = nil
 
     private var symbol: String {
         switch notice.tone {
@@ -1490,14 +1556,16 @@ struct NoticeBar: View {
             .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)
             Spacer(minLength: 16)
-            if let action { Button(action.0, action: action.1) }
-            Button(action: dismiss) {
-                Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).frame(width: 22, height: 22)
+            if let action { Button(action.0, action: action.1).disabled(actionDisabled) }
+            if let dismiss {
+                Button(action: dismiss) {
+                    Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).frame(width: 22, height: 22)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("Dismiss")
+                .accessibilityLabel("Dismiss")
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .help("Dismiss")
-            .accessibilityLabel("Dismiss")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)

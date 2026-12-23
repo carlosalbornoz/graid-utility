@@ -17,7 +17,7 @@ struct SettingsView: View {
     @Environment(\.openWindow) private var openWindow
 
     final class ServiceState: ObservableObject {
-        @Published var unlock: UnlockService.State = UnlockService.status()
+        @Published var unlock: UnlockService.State = .notInstalled
         @Published var busy = false
         @Published var error: String?
         @Published var loginNeedsApproval = LoginItem.needsApproval
@@ -176,6 +176,7 @@ struct SettingsView: View {
                 svc.busy = false
                 if let r = result, !r.isEmpty { svc.error = r }
                 svc.reload()
+                model.refreshUnlockServiceStatus(force: true)
                 model.refresh()
             }
         }
@@ -208,7 +209,7 @@ struct MenuBarContent: View {
             ForEach(model.units) { u in
                 Text("\(model.units.count > 1 ? model.name(of: u) : u.model.name): \(modeText(u.caps.currentMode)), \(u.statusText)")
                 ForEach(u.disks.presentPorts, id: \.index) { p in
-                    Text("    Disk \(p.index + 1): \(diskStatusText(p.status))")
+                    Text("    Disk \(p.index + 1): \(p.state.text)")
                 }
             }
             if let idle = model.idleSince {
@@ -220,8 +221,9 @@ struct MenuBarContent: View {
         case .scanning: Text("Checking…")
         case .startingUp: Text("G-RAID connected: starting up…")
         case .ejected:
-            Text("G-RAID ejected: safe to unplug")
-            Button("Mount Again") { model.mountAgain() }
+            Text(model.isMounting ? "G-RAID mounting…" : "G-RAID ejected: safe to unplug")
+            Button(model.isMounting ? "Mounting…" : "Mount Again") { model.mountAgain() }
+                .disabled(!model.canStartOperation)
         }
         if let last = model.recentEvents.last {
             Divider()
@@ -230,10 +232,14 @@ struct MenuBarContent: View {
         Divider()
         Button("Open G-RAID Utility") { show("main") }
         Button("Event History…") { show("history") }
-        Button("Settings…") {
-            NSApp.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
-            NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+        if #available(macOS 14.0, *) {
+            MenuBarSettingsButton()
+        } else {
+            Button("Settings…") {
+                NSApp.setActivationPolicy(.regular)
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+            }
         }
         Divider()
         Button("Quit G-RAID Utility") { NSApp.terminate(nil) }
@@ -243,6 +249,19 @@ struct MenuBarContent: View {
         NSApp.setActivationPolicy(.regular)
         openWindow(id: id)
         NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+@available(macOS 14.0, *)
+private struct MenuBarSettingsButton: View {
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        Button("Settings…") {
+            NSApp.setActivationPolicy(.regular)
+            openSettings()
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 }
 
