@@ -347,15 +347,80 @@ struct SpinningSymbol: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        // A plain rotation rather than the system rotate effect, which didn't always draw.
         if spinning && !reduceMotion {
-            TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
-                Image(systemName: name)
-                    .rotationEffect(.degrees((context.date.timeIntervalSinceReferenceDate / 2).truncatingRemainder(dividingBy: 1) * 360))
-            }
+            // The still symbol keeps the size and baseline. Core Animation turns the visible one,
+            // so a rebuild lasting hours doesn't redraw the window's views for every frame.
+            Image(systemName: name)
+                .hidden()
+                .overlay { TurningSymbol(name: name) }
+                .accessibilityRepresentation { Image(systemName: name) }
         } else {
             Image(systemName: name)
         }
+    }
+}
+
+private struct TurningSymbol: NSViewRepresentable {
+    let name: String
+
+    func makeNSView(context: Context) -> TurningSymbolView { TurningSymbolView() }
+
+    /// The environment carries the font, colour, appearance and contrast set around the symbol.
+    func updateNSView(_ view: TurningSymbolView, context: Context) {
+        let environment = context.environment
+        view.host.rootView = AnyView(Image(systemName: name).environment(\.self, environment))
+    }
+}
+
+/// Turns a symbol by animating its layer: the views aren't updated while it runs.
+private final class TurningSymbolView: NSView {
+    private static let animationKey = "turn"
+    private static let secondsPerTurn = 2.0, framesPerSecond = 30.0
+    let host = NSHostingView(rootView: AnyView(EmptyView()))
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        addSubview(host)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) isn't used") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { turn() }
+    }
+
+    override func layout() {
+        super.layout()
+        guard host.frame != bounds else { return }
+        host.frame = bounds
+        turn()
+    }
+
+    private func turn() {
+        guard let layer = host.layer, !layer.bounds.isEmpty else { return }
+        // A layer turns about its anchor point, and AppKit keeps that in a view's corner. So each
+        // step moves the centre to the anchor, turns, and moves it back.
+        let x = layer.bounds.width * (0.5 - layer.anchorPoint.x), y = layer.bounds.height * (0.5 - layer.anchorPoint.y)
+        let steps = Int(Self.secondsPerTurn * Self.framesPerSecond)
+        let animation = CAKeyframeAnimation(keyPath: "transform")
+        animation.values = (0..<steps).map { step in
+            // Clockwise: a layer turns in its superview's coordinates, and in this view y points up.
+            let angle = -2 * .pi * CGFloat(step) / CGFloat(steps)
+            let turned = CATransform3DRotate(CATransform3DMakeTranslation(x, y, 0), angle, 0, 0, 1)
+            return NSValue(caTransform3D: CATransform3DTranslate(turned, -x, -y, 0))
+        }
+        animation.calculationMode = .discrete
+        animation.duration = Self.secondsPerTurn
+        animation.repeatCount = .infinity
+        animation.isRemovedOnCompletion = false
+        // From the clock, so every symbol points the same way and a restart doesn't jump.
+        animation.timeOffset = CACurrentMediaTime().truncatingRemainder(dividingBy: Self.secondsPerTurn)
+        layer.add(animation, forKey: Self.animationKey)
     }
 }
 
