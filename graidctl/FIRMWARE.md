@@ -402,7 +402,9 @@ One snapshot only: needs a second one with both drives as members to confirm.
 **During a manual rebuild (15:16, Bay 1 → Bay 2):** volume Rebuilding, 0x04BF = 00, 0x0629 = 00,
 **0x060A = 02** (the receiving port's bit: confirms 0x060A as the rebuild-target mask), 0x0499 = 02,
 **0x04AC–0x04B3 = 02 8f cb 00 · 00 00 00 00 → position 42,978,048 sectors**, growing toward the end
-value at 0x04B4. Same layout as the end value (two big-endian dwords, low first). Bay 2's record
+value at 0x04B4. Same layout as the end value (two big-endian dwords, low first). At ~150 ms per
+GetRegister the copy moves tens of thousands of sectors between two bytes, so a multi-byte read has
+to allow for carries (`readRebuildPosition`). Bay 2's record
 **+0x16 went 00 → 01** on becoming a member again; +0x17 stayed ff.
 
 **After the rebuild, both drives in sync (2026-11-09 00:51):** volume Online, 0x04BF = 01,

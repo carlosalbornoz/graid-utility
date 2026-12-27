@@ -434,9 +434,11 @@ drive goes into the empty bay of a degraded RAID 1, so the app mostly guides and
   across launches (`soleActiveMember`, `isMemberSwap`, UserDefaults `activeMember.*`): a critical
   event and notification, and a red warning in the Rebuild panel until the array is back in sync.
 - **Real rebuild progress — built 2026-11-08, from live reads.** While a RAID 1 copy runs or is
-  paused (firmware 14… only), each refresh reads the rebuild position and end from controller
-  RAM 0x04AC–0x04BB (16 GetRegister reads; `readRebuildPosition`, `decodeRebuildPosition`, decode
-  checked against the bytes logged during the 2026-11-08 rebuild). The status line says
+  paused (firmware 14… only), each refresh reads the rebuild position from controller RAM
+  (`readRebuildPosition`: 0x04AC, 0x04B3, 0x04AD, then 0x04AC again; normally 4 GetRegister reads,
+  to the nearest 32 MiB below, checked against the bytes logged during the 2026-11-08 rebuild).
+  The end is the volume size, or 0x04B4–0x04BB if that can't be right. v2.4.1 read all 16 bytes
+  until two passes agreed, which a moving copy never does. The new read hasn't run on hardware. The status line says
   "Rebuilding · 41 %", the receiving bay says "Receiving the copy · 41 % done", and the Replace
   guide shows a real bar with "about N hours left" once the position has moved for a minute
   (`rebuildTimeLeft`, from the first reading this session). Falls back to the old indeterminate
