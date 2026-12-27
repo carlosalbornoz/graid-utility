@@ -905,6 +905,44 @@ func selfTest() -> Bool {
               && parse("firmware-dump -h").map { asksForHelp($0.positional) } == true
               && parse("firmware-dump out.bin").map { asksForHelp($0.positional) } == false)
     }
+
+    // --- Reusing the capabilities discovery just read (no repeated GetCapabilities) ---
+    do {
+        let cand = Candidate(bsdName: "disk99", mediaName: "", model: "", proto: "SATA", isInternal: false, size: 0)
+        let sim = ControllerSimulator(), dev = Device(simulator: sim)
+        let found = probe(cand, dev)
+        let t0 = Date()
+        let read = try? fetchAll(dev, known: found?.caps)
+        check("reuse: status after discovery asks for capabilities once, with no wait",
+              read != nil && sim.receivedOpcodes == [0x10, 0x11, 0x15, 0x17] && Date().timeIntervalSince(t0) < 0.5)
+        check("reuse: the same bytes as a fresh read", read?.0.raw == sim.caps && read?.1.raw == sim.raid && read?.2.raw == sim.disks)
+        check("reuse: discovery hands back the disk it read", found?.device === dev)
+
+        // Mode changes and rebuilds pass nothing and must still read everything.
+        let before = sim.receivedOpcodes.count
+        _ = try? fetchAll(dev)
+        check("reuse: without known capabilities everything is read", Array(sim.receivedOpcodes[before...]) == [0x11, 0x15, 0x17])
+
+        // Discovery's own capabilities read failed: ask again rather than give up.
+        let failing = ControllerSimulator(), fdev = Device(simulator: failing)
+        failing.faults[0x11] = [.refuse(0xFF), .refuse(0xFF), .refuse(0xFF)]
+        let partial = probe(cand, fdev)
+        check("reuse: failed capabilities in discovery are read again",
+              partial != nil && partial?.caps == nil && (try? fetchAll(fdev, known: partial?.caps))?.0.raw == failing.caps)
+
+        // Individual mode: two disks, one controller and one result sector. Discovery ends on the second.
+        let shared = ControllerSimulator()
+        shared.caps[36] = 0
+        let bays = [Device(simulator: shared), Device(simulator: shared)].compactMap { probe(cand, $0) }
+        let first = bays.first.flatMap { f in try? fetchAll(f.device, known: f.caps) }
+        check("reuse: Individual mode reads the first disk after probing both",
+              bays.count == 2 && first?.0.currentMode == 0 && first?.2.raw == shared.disks
+              && shared.receivedOpcodes == [0x10, 0x11, 0x10, 0x11, 0x15, 0x17])
+
+        // Known capabilities don't hide a controller that has gone.
+        shared.detached = true
+        check("reuse: a disk gone after discovery is still an error", bays.first.flatMap { f in try? fetchAll(f.device, known: f.caps) } == nil)
+    }
     return ok
 }
 
