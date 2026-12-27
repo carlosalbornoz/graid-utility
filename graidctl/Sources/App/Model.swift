@@ -648,7 +648,7 @@ final class AppModel: ObservableObject {
                 // A G-RAID that missed one read while its disk is still attached stays on screen
                 // with its last status, instead of vanishing (and closing its sheets) for a moment.
                 let glitched = self.record(scan: result)
-                // Keep the last good rebuild position if this scan's reads disagreed while still rebuilding.
+                // Keep the last good rebuild position if this scan couldn't read it while still rebuilding.
                 let previousRebuild = Dictionary(uniqueKeysWithValues: self.units.compactMap { u in u.rebuild.map { (u.id, $0) } })
                 let freshUnits = result.units.map { u -> Unit in
                     guard u.rebuild == nil, u.status.mode == 2, u.status.volume.isRebuilding,
@@ -744,9 +744,9 @@ final class AppModel: ObservableObject {
                 var unit = Unit(path: c.rawPath, bsdNames: [c.bsdName], productName: name,
                                 caps: caps, raid: raid, disks: disks)
                 unit.partitions = partitions(onWholeDisk: c.bsdName)
-                // Only while a RAID 1 copy runs or is paused: 16 one-byte reads of controller RAM.
+                // Only while a RAID 1 copy runs or is paused: normally 4 one-byte reads of controller RAM.
                 if unit.status.mode == 2, unit.status.volume.isRebuilding {
-                    unit.rebuild = readRebuildPosition(dev: dev, caps: caps)
+                    unit.rebuild = readRebuildPosition(dev: dev, caps: caps, raid: raid)
                 }
                 units[caps.uniqueID] = unit
             }

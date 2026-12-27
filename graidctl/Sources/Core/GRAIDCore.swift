@@ -1285,42 +1285,48 @@ struct RebuildPosition: Equatable {
     var fraction: Double { end > 0 ? min(1, Double(position) / Double(end)) : 0 }
 }
 
-let rebuildPositionAddresses: [UInt16] = Array(0x04AC...0x04BB)
-
-func decodeRebuildPosition(_ b: [UInt8]) -> RebuildPosition? {
-    guard b.count == 16 else { return nil }
-    func dword(_ i: Int) -> UInt64 { UInt64(b[i]) << 24 | UInt64(b[i + 1]) << 16 | UInt64(b[i + 2]) << 8 | UInt64(b[i + 3]) }
-    let position = dword(4) << 32 | dword(0), end = dword(12) << 32 | dword(8)
-    guard end > 0, position <= end else { return nil }
-    return RebuildPosition(position: position, end: end)
-}
-
-/// Accept a rebuild position only when two consecutive reads agree, preventing torn
-/// multi-byte reads across the 16 separate GetRegister calls. Retries at most `maxRetries`
-/// times after the initial read, and stops immediately if `read` throws.
-func readConsistentRebuildPosition(maxRetries: Int = 4, read: () throws -> RebuildPosition?) -> RebuildPosition? {
-    guard maxRetries >= 1 else { return nil }
-    do {
-        var previous = try read()
-        for _ in 0..<maxRetries {
-            let current = try read()
-            if let current, current == previous { return current }
-            previous = current
-        }
-        return nil
-    } catch {
-        return nil
-    }
-}
-
-/// Read the rebuild position, or nil when this firmware's layout isn't known, the bytes don't
-/// make sense, or consecutive reads don't agree. Read-only (GetRegister, RAM only).
-func readRebuildPosition(dev: Device, caps: Capabilities) -> RebuildPosition? {
+/// Read the position of the running (or paused) RAID 1 copy, or nil when this firmware's layout
+/// isn't known, a read fails, or the bytes don't make sense. Read-only (GetRegister, RAM only).
+///
+/// Each byte costs a whole command (~150 ms on hardware) and the copy moves meanwhile, so reading
+/// all 16 bytes until two passes agree never finishes. This reads bits 24-31 (0x04AC), bits 32-39
+/// (0x04B3), bits 16-23 (0x04AD), then 0x04AC again. The position only grows, and never by the
+/// 2 TB it takes 0x04AC to come round to the same value, so when both reads of 0x04AC match, no
+/// carry reached it or 0x04B3 in between, and the three bytes belong to one moment: the one when
+/// 0x04AD was read. When they differ, the newer 0x04AC starts the next try. The low 16 bits
+/// aren't read, so the result is up to 65,535 sectors (32 MiB) behind.
+func readRebuildPosition(dev: Device, caps: Capabilities, raid: RaidStatus) -> RebuildPosition? {
     guard DeviceModel.identify(caps) == .graidTB2 else { return nil }
-    return readConsistentRebuildPosition {
-        let ram = try readRAM(dev: dev, addresses: rebuildPositionAddresses)
-        return decodeRebuildPosition(rebuildPositionAddresses.map { ram[$0] ?? 0 })
+    func byte(_ address: UInt16) throws -> UInt64 {
+        guard let b = try readRAM(dev: dev, addresses: [address])[address] else { throw ToolError("no reply") }
+        return UInt64(b)
     }
+    do {
+        var top = try byte(0x04AC)
+        // 0x04AC changes every 8 GB, so one retry is normally enough.
+        for _ in 0..<3 {
+            let high = try byte(0x04B3), low = try byte(0x04AD), again = try byte(0x04AC)
+            guard again == top else { top = again; continue }
+            let position = high << 32 | top << 24 | low << 16
+            guard let end = try rebuildEnd(dev: dev, volume: raid.volume(0), position: position) else { return nil }
+            return RebuildPosition(position: position, end: end)
+        }
+    } catch {}
+    return nil
+}
+
+/// Where the copy ends, in sectors. In both RAM dumps (FIRMWARE.md) this was exactly the volume
+/// size, which the status reply already gives; the controller's own value (0x04B4-0x04BB, fixed
+/// during a copy) is read only when that size can't be right. Nil from 2^40 sectors (562 TB) up:
+/// the position's bytes above that (0x04B0-0x04B2) aren't read, so they must be known to be zero.
+private func rebuildEnd(dev: Device, volume: Volume, position: UInt64) throws -> UInt64? {
+    func plausible(_ end: UInt64) -> Bool { end > 0 && position <= end && end < 1 << 40 }
+    if volume.bytesPerBlock == UInt16(sectorSize), plausible(volume.totalBlocks) { return volume.totalBlocks }
+    let ram = try readRAM(dev: dev, addresses: Array(0x04B4...0x04BB))
+    // Two big-endian dwords, the low one first.
+    let order: [UInt16] = [0x04B8, 0x04B9, 0x04BA, 0x04BB, 0x04B4, 0x04B5, 0x04B6, 0x04B7]
+    let end = order.reduce(UInt64(0)) { $0 << 8 | UInt64(ram[$1] ?? 0) }
+    return plausible(end) ? end : nil
 }
 
 /// Time left from two readings of the position, or nil until the copy has visibly moved.

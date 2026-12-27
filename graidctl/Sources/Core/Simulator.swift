@@ -85,6 +85,21 @@ final class ControllerSimulator {
         x[0x04BF] = 1; x[0x0629] = 2; x[0x060B] = 0x01; x[0x060A] = 0
         return x
     }()
+    /// The RAID 1 copy position in RAM (0x04AC, two big-endian dwords, the low one first).
+    var copyPosition: UInt64 {
+        get {
+            let order = [0x04B0, 0x04B1, 0x04B2, 0x04B3, 0x04AC, 0x04AD, 0x04AE, 0x04AF]
+            return order.reduce(UInt64(0)) { $0 << 8 | UInt64(xdata[$1]) }
+        }
+        set {
+            for i in 0..<4 {
+                xdata[0x04AC + i] = UInt8(truncatingIfNeeded: newValue >> UInt64(24 - 8 * i))
+                xdata[0x04B0 + i] = UInt8(truncatingIfNeeded: newValue >> UInt64(56 - 8 * i))
+            }
+        }
+    }
+    /// How far a running copy moves before each GetRegister is answered, in sectors.
+    var copyStep: UInt64 = 0
     /// Every valid-CRC packet received, by opcode (including refused or dropped ones).
     private(set) var receivedOpcodes: [UInt8] = []
     /// Commands whose handler actually ran, by opcode, for tests.
@@ -204,6 +219,7 @@ final class ControllerSimulator {
             return (0x20, [])
         case 0x50:
             let addr = Int(command[2]) << 8 | Int(command[3])
+            if copyStep > 0 { copyPosition += copyStep }
             return addr < xdata.count ? (0x20, [xdata[addr]]) : (0xFF, [])
         case 0x20:
             let addr = (Int(command[2]) << 8 | Int(command[3])) << 7

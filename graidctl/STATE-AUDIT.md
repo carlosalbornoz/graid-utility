@@ -82,7 +82,9 @@ Each phase ends with a check that proves it. Phases go in order of risk: phase A
 - Settings… in the menu bar uses `openSettings` on macOS 14+.
 - DiskArbitration sessions run in common run-loop modes.
 - The unlock wait requires the service to be running.
-- The rebuild position is read twice and must agree.
+- The rebuild position is read twice and must agree. *Replaced:* a running copy moves between two
+  16-byte passes, so they never agreed. Only the top byte (0x04AC) is now read twice, around the
+  others (`readRebuildPosition`).
 - `watch-ram` reopens the disk by its unique ID after a reset.
 - The unlock daemon skips disks over its probe limit.
 - Individual mode waits until the expected number of disks is present.

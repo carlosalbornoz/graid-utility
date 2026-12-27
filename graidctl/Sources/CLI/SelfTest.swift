@@ -387,62 +387,96 @@ func selfTest() -> Bool {
     check("readRAM: watch list is RAM only", raid1WatchFields.allSatisfy { $0.addresses.allSatisfy { $0 < ramLimit } })
 
     // --- Rebuild position (live bytes from 2026-11-08) ---
-    let liveRebuildBytes: [UInt8] = [0x02, 0x8f, 0xcb, 0x00, 0, 0, 0, 0, 0xd1, 0xbf, 0x00, 0x00, 0, 0, 0, 0x01]
-    let pos = decodeRebuildPosition(liveRebuildBytes)
-    check("rebuild position: live bytes decode", pos?.position == 42_978_048 && pos?.end == 7_813_922_816)
-    check("rebuild position: fraction", abs((pos?.fraction ?? 0) - 0.0055) < 0.0001)
-    check("rebuild position: garbage rejected", decodeRebuildPosition([UInt8](repeating: 0xFF, count: 8) + [0, 0, 0, 1, 0, 0, 0, 0]) == nil)
     do {
-        // Simulator test: readRebuildPosition reads twice (32 GetRegister calls) and accepts agreement.
-        let posSim = ControllerSimulator()
-        for (i, addr) in rebuildPositionAddresses.enumerated() { posSim.xdata[Int(addr)] = liveRebuildBytes[i] }
-        let posDev = Device(simulator: posSim)
-        let tb2Caps = Capabilities(raw: posSim.caps)
-        let readPos = readRebuildPosition(dev: posDev, caps: tb2Caps)
-        check("rebuild position: simulator reads twice and accepts agreeing value",
-              readPos == RebuildPosition(position: 42_978_048, end: 7_813_922_816)
-              && posSim.executedOpcodes.filter { $0 == 0x50 }.count == 32)
-        // Transport failure stops without retrying more passes.
-        posSim.faults[0x50] = [.refuse(0xE0), .refuse(0xE0), .refuse(0xE0)]
-        let beforeErr = posSim.receivedOpcodes.filter { $0 == 0x50 }.count
-        let errPos = readRebuildPosition(dev: posDev, caps: tb2Caps)
-        check("rebuild position: transport error aborts immediately",
-              errPos == nil && posSim.receivedOpcodes.filter { $0 == 0x50 }.count == beforeErr + 3)
-        // Non-TB2 firmware skips RAM reads.
-        var nonTB2 = posSim.caps; nonTB2.replaceSubrange(8..<10, with: [0x16, 0x05])
-        let beforeSkip = posSim.receivedOpcodes.filter { $0 == 0x50 }.count
-        check("rebuild position: non-TB2 firmware returns nil without reading RAM",
-              readRebuildPosition(dev: posDev, caps: Capabilities(raw: nonTB2)) == nil
-              && posSim.receivedOpcodes.filter { $0 == 0x50 }.count == beforeSkip)
+        let end: UInt64 = 7_813_922_816   // RAID 1 of two 4 TB drives
+        func copying(at position: UInt64? = nil, step: UInt64 = 0, volume: UInt64 = 7_813_922_816) -> (dev: Device, sim: ControllerSimulator) {
+            let sim = ControllerSimulator()
+            sim.xdata.replaceSubrange(0x04AC...0x04BB, with: [0x02, 0x8f, 0xcb, 0x00, 0, 0, 0, 0, 0xd1, 0xbf, 0x00, 0x00, 0, 0, 0, 0x01])
+            if let position { sim.copyPosition = position }
+            sim.copyStep = step
+            sim.caps[36] = 2; sim.raid[0] = 2; sim.raid[4] = 2; sim.raid[5] = 2
+            for i in 0..<8 { sim.raid[12 + i] = UInt8(truncatingIfNeeded: volume >> UInt64(56 - 8 * i)) }
+            return (Device(simulator: sim), sim)
+        }
+        func read(_ d: Device, _ sim: ControllerSimulator) -> RebuildPosition? {
+            readRebuildPosition(dev: d, caps: Capabilities(raw: sim.caps), raid: RaidStatus(raw: sim.raid))
+        }
+        func registerReads(_ sim: ControllerSimulator) -> Int { sim.receivedOpcodes.filter { $0 == 0x50 }.count }
 
-        // Pure-function agreement tests (L3: torn carry jump rejected, bounded retries).
-        let end: UInt64 = 7_813_922_816
-        let torn = RebuildPosition(position: 0, end: end)
-        let good = RebuildPosition(position: 0x0100_0000, end: end)
-        func runSeq(_ values: [RebuildPosition?], maxRetries: Int = 4) -> (RebuildPosition?, Int) {
-            var i = 0
-            let res = readConsistentRebuildPosition(maxRetries: maxRetries) {
-                defer { i += 1 }
-                return i < values.count ? values[i] : nil
+        // 0x028FCB00, rounded down to 0x028F0000.
+        let (dev, sim) = copying()
+        let paused = read(dev, sim)
+        check("rebuild position: paused copy, live bytes, 4 reads",
+              paused == RebuildPosition(position: 0x028F_0000, end: end) && registerReads(sim) == 4)
+        check("rebuild position: fraction", abs((paused?.fraction ?? 0) - 0.0055) < 0.0001)
+
+        // A copy that moves between reads, as a real one does, with every carry landing on every
+        // read: never ahead of the copy, nor more than 32 MiB behind where it started.
+        var missing = 0, wrong = 0, most = 0
+        let carries: [UInt64] = [0x1_0000, 0x0100_0000, 0x0200_0000, 0xD100_0000, 0x1_0000_0000, 0x1_0100_0000]
+        for step: UInt64 in [1, 256, 47_700, 65_536, 1_048_576] {
+            for carry in carries {
+                for before: UInt64 in 0...12 {
+                    for offset: UInt64 in [0, 1] where carry >= before * step + offset {
+                        let start = carry - before * step - offset
+                        let (dev, sim) = copying(at: start, step: step)
+                        let p = read(dev, sim)
+                        most = max(most, registerReads(sim))
+                        guard let p else { missing += 1; continue }
+                        if p.position > sim.copyPosition || p.position + 65_536 <= start { wrong += 1 }
+                    }
+                }
             }
-            return (res, i)
         }
-        let eq = runSeq([good, good, torn])
-        check("rebuild position: two agreeing reads return immediately", eq.0 == good && eq.1 == 2)
-        let afterTorn = runSeq([torn, good, good])
-        check("rebuild position: torn carry jump rejected, next agreeing pair accepted", afterTorn.0 == good && afterTorn.1 == 3)
-        let afterNil = runSeq([nil, good, good])
-        check("rebuild position: invalid read followed by agreeing pair accepted", afterNil.0 == good && afterNil.1 == 3)
-        let moving = runSeq((1...6).map { RebuildPosition(position: UInt64($0 * 1000), end: end) }, maxRetries: 4)
-        check("rebuild position: always-changing reads return nil after bounded retries", moving.0 == nil && moving.1 == 5)
-        let nils = runSeq([nil, nil, nil, nil, nil], maxRetries: 4)
-        check("rebuild position: consecutive nil reads never count as agreement", nils.0 == nil && nils.1 == 5)
-        var throwCount = 0
-        let threw = readConsistentRebuildPosition(maxRetries: 4) {
-            throwCount += 1
-            throw ToolError("io")
+        check("rebuild position: always found while the copy moves", missing == 0)
+        check("rebuild position: never torn by a carry", wrong == 0)
+        check("rebuild position: at most one retry (7 reads)", most == 7)
+        let (fastDev, fastSim) = copying(step: 0x0100_0000)
+        check("rebuild position: gives up when 0x04AC never settles", read(fastDev, fastSim) == nil && registerReads(fastSim) == 10)
+        let (doneDev, doneSim) = copying(at: end)
+        check("rebuild position: reaches 100 %", read(doneDev, doneSim)?.fraction == 1)
+
+        // The end comes from the volume size; the controller's own value is the fallback.
+        for (name, volume) in [("no volume size", UInt64(0)), ("a volume size below the position", UInt64(1000))] {
+            let (dev, sim) = copying(volume: volume)
+            check("rebuild position: end read from RAM with \(name)", read(dev, sim)?.end == end && registerReads(sim) == 12)
         }
-        check("rebuild position: throwing read stops on first failure", threw == nil && throwCount == 1)
+        let (pastDev, pastSim) = copying(at: end + 65_536)
+        check("rebuild position: past both ends is refused", read(pastDev, pastSim) == nil)
+        let (hugeDev, hugeSim) = copying(volume: 1 << 40)
+        hugeSim.xdata[0x04BA] = 1
+        check("rebuild position: refused when the unread top bytes could matter", read(hugeDev, hugeSim) == nil)
+
+        // Failures end the attempt.
+        let (refusedDev, refusedSim) = copying()
+        refusedSim.faults[0x50] = [.refuse(0xE0), .refuse(0xE0), .refuse(0xE0)]
+        check("rebuild position: a refused command ends the attempt", read(refusedDev, refusedSim) == nil && registerReads(refusedSim) == 3)
+        let (goneDev, goneSim) = copying()
+        goneSim.faults[0x50] = [.stale(0), .stale(0), .detach]
+        check("rebuild position: disk gone mid-read", read(goneDev, goneSim) == nil && registerReads(goneSim) == 3)
+        let (otherDev, otherSim) = copying()
+        otherSim.caps.replaceSubrange(8..<10, with: [0x16, 0x05])
+        check("rebuild position: other firmware is never asked", read(otherDev, otherSim) == nil && registerReads(otherSim) == 0)
+
+        // Speed and time left from positions rounded down to 32 MiB.
+        func rounded(_ sectors: Double) -> UInt64 { UInt64(sectors) & ~0xFFFF }
+        let start = Date(timeIntervalSince1970: 0)
+        for (mbps, poll, percent) in [(163.0, 15.0, 3.0), (120, 15, 3), (120, 60, 1), (60, 15, 5)] {
+            let perSecond = mbps * 1e6 / 512
+            var speed: Double?, worst = 0.0
+            for i in 1...100 {
+                let a = Double(i - 1) * poll, b = Double(i) * poll
+                speed = rebuildSpeed(last: (start.addingTimeInterval(a), rounded(a * perSecond)),
+                                     now: (start.addingTimeInterval(b), rounded(b * perSecond)), previous: speed)
+                worst = max(worst, abs((speed ?? 0) / (mbps * 1e6) - 1))
+            }
+            check("rebuild speed: \(Int(mbps)) MB/s every \(Int(poll)) s, within \(Int(percent)) %", worst <= percent / 100)
+        }
+        let minute = rebuildTimeLeft(first: (start, 0), now: (start.addingTimeInterval(60), rounded(60 * 234_375)), end: end)
+        let exact = Double(end) / 234_375 - 60
+        check("rebuild time left: first minute at 120 MB/s, within 1 %", minute.map { abs($0 / exact - 1) < 0.01 } ?? false)
+        check("rebuild time left: none for a paused copy", rebuildTimeLeft(first: (start, 65_536), now: (start.addingTimeInterval(600), 65_536), end: end) == nil)
+        check("rebuild time left: zero at the end", rebuildTimeLeft(first: (start, 0), now: (start.addingTimeInterval(30_000), end), end: end) == 0)
     }
     let t0 = Date(timeIntervalSince1970: 0)
     let left = rebuildTimeLeft(first: (t0, 0), now: (t0.addingTimeInterval(600), 600 * 270_000), end: 7_813_922_816)
