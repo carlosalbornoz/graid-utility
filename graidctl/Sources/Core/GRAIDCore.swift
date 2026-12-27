@@ -921,6 +921,15 @@ func wholeDisks() -> [Candidate] {
 struct Found {
     let candidate: Candidate
     let caps: Capabilities?
+    /// The open disk that gave `caps`, so a caller that reuses them talks to the same disk.
+    let device: Device
+}
+
+/// Ask one open disk whether it's a G-RAID; nil if it doesn't answer as one.
+func probe(_ c: Candidate, _ dev: Device) -> Found? {
+    guard let id = try? dev.execute(.identify), id.ok else { return nil }
+    let caps = (try? dev.execute(.capabilities)).flatMap { $0.ok ? Capabilities(raw: $0.reply) : nil }
+    return Found(candidate: c, caps: caps, device: dev)
 }
 
 /// Probe external SATA whole disks (the G-RAID shows up as AHCI/SATA over Thunderbolt).
@@ -930,21 +939,26 @@ func discover(anyProtocol: Bool, verbose: Bool, skipping: Set<String> = []) -> [
     for c in candidateDisks(anyProtocol: anyProtocol) where !skipping.contains(c.bsdName) {
         guard let dev = try? Device(path: c.rawPath) else { continue }
         dev.verbose = verbose
-        guard let id = try? dev.execute(.identify), id.ok else { continue }
-        let caps = (try? dev.execute(.capabilities)).flatMap { $0.ok ? Capabilities(raw: $0.reply) : nil }
-        found.append(Found(candidate: c, caps: caps))
+        if let f = probe(c, dev) { found.append(f) }
     }
     return found
 }
 
-func fetchAll(_ dev: Device) throws -> (Capabilities, RaidStatus, DiskStatus) {
-    let r1 = try dev.execute(.capabilities)
-    guard r1.ok else { throw ToolError("GetCapabilities failed: \(r1.ack)") }
+/// `known` is a GetCapabilities reply just read from this same device. Asking again straight away
+/// gives an identical reply, which readAck can only tell from a stale one by waiting a second.
+/// Anything that goes on to change the array must leave it out and read everything fresh.
+func fetchAll(_ dev: Device, known: Capabilities? = nil) throws -> (Capabilities, RaidStatus, DiskStatus) {
+    let caps: Capabilities
+    if let known { caps = known } else {
+        let r1 = try dev.execute(.capabilities)
+        guard r1.ok else { throw ToolError("GetCapabilities failed: \(r1.ack)") }
+        caps = Capabilities(raw: r1.reply)
+    }
     let r2 = try dev.execute(.raidStatus)
     guard r2.ok else { throw ToolError("GetRAIDStatus failed: \(r2.ack)") }
     let r3 = try dev.execute(.diskStatus)
     guard r3.ok else { throw ToolError("GetDiskStatus failed: \(r3.ack)") }
-    return (Capabilities(raw: r1.reply), RaidStatus(raw: r2.reply), DiskStatus(raw: r3.reply))
+    return (caps, RaidStatus(raw: r2.reply), DiskStatus(raw: r3.reply))
 }
 
 // MARK: - Mode change (shared by CLI and app)

@@ -17,11 +17,12 @@ func requireRoot() throws {
 var simulate = false
 let sharedSimulator = ControllerSimulator()
 
-func pickDevice(_ explicit: String?, anyProtocol: Bool, verbose: Bool) throws -> (Device, Candidate?) {
+/// The capabilities are the ones discovery just read from the returned device, or nil.
+func pickDevice(_ explicit: String?, anyProtocol: Bool, verbose: Bool) throws -> (Device, Candidate?, Capabilities?) {
     if simulate {
         let dev = Device(simulator: sharedSimulator)
         dev.verbose = verbose
-        return (dev, nil)
+        return (dev, nil, nil)
     }
     if let e = explicit {
         let path = devicePath(e)
@@ -31,16 +32,14 @@ func pickDevice(_ explicit: String?, anyProtocol: Bool, verbose: Bool) throws ->
         if !id.ok {
             throw ToolError("\(path) did not answer as a G-RAID controller (\(id.ack))")
         }
-        return (dev, nil)
+        return (dev, nil, nil)
     }
     let found = discover(anyProtocol: anyProtocol, verbose: verbose)
     if found.isEmpty { throw ToolError("no G-RAID with Thunderbolt found (try --any-protocol, or name the disk: graidctl status disk4)") }
     // In Individual mode both bays appear as separate disks on the same controller.
     let ids = Set(found.map { $0.caps?.uniqueID ?? $0.candidate.bsdName })
     if ids.count > 1 { throw ToolError("more than one G-RAID found (\(found.map { $0.candidate.bsdName }.joined(separator: ", "))); name one explicitly") }
-    let dev = try Device(path: found[0].candidate.rawPath)
-    dev.verbose = verbose
-    return (dev, found[0].candidate)
+    return (found[0].device, found[0].candidate, found[0].caps)
 }
 
 func cmdList(anyProtocol: Bool, verbose: Bool) throws {
@@ -57,8 +56,8 @@ func cmdList(anyProtocol: Bool, verbose: Bool) throws {
 
 func cmdStatus(device: String?, anyProtocol: Bool, verbose: Bool, json: Bool) throws {
     try requireRoot()
-    let (dev, cand) = try pickDevice(device, anyProtocol: anyProtocol, verbose: verbose)
-    let (caps, raid, disks) = try fetchAll(dev)
+    let (dev, cand, known) = try pickDevice(device, anyProtocol: anyProtocol, verbose: verbose)
+    let (caps, raid, disks) = try fetchAll(dev, known: known)
     let status = UnitStatus(caps: caps, raid: raid, disks: disks)
     let vol = raid.volume(0)
 
@@ -102,7 +101,7 @@ func cmdStatus(device: String?, anyProtocol: Bool, verbose: Bool, json: Bool) th
 
 func cmdSetMode(device: String?, mode: TargetMode, name: String, confirmed: Bool, anyProtocol: Bool, verbose: Bool) throws {
     try requireRoot()
-    let (dev, cand) = try pickDevice(device, anyProtocol: anyProtocol, verbose: verbose)
+    let (dev, cand, _) = try pickDevice(device, anyProtocol: anyProtocol, verbose: verbose)
     let (caps, _, disks) = try fetchAll(dev)
     if let problem = controllerProblem(caps: caps) { throw ToolError(problem) }
     if let problem = modeChangeProblem(mode: mode, name: name, disks: disks) { throw ToolError(problem) }
@@ -147,7 +146,7 @@ func cmdRebuild(device: String?, sourceBay: Int?, confirmed: Bool, anyProtocol: 
     try requireRoot()
     guard let bay = sourceBay, bay == 1 || bay == 2 else { throw ToolError("rebuild needs --from 1 or --from 2: the bay holding the good copy") }
     let source = bay - 1
-    let (dev, cand) = try pickDevice(device, anyProtocol: anyProtocol, verbose: verbose)
+    let (dev, cand, _) = try pickDevice(device, anyProtocol: anyProtocol, verbose: verbose)
     let (caps, raid, disks) = try fetchAll(dev)
     let status = UnitStatus(caps: caps, raid: raid, disks: disks)
     if let problem = controllerProblem(caps: caps) { throw ToolError(problem) }
@@ -188,8 +187,11 @@ func cmdRebuild(device: String?, sourceBay: Int?, confirmed: Bool, anyProtocol: 
 func cmdWatchRAM(device: String?, interval: Double, count: Int?, dumpPorts: Bool, anyProtocol: Bool, verbose: Bool) throws {
     try requireRoot()
     if oldConfiguratorRunning() { throw ToolError(oldConfiguratorText) }
-    var dev: Device? = try pickDevice(device, anyProtocol: anyProtocol, verbose: verbose).0
-    var expectedID: String? = (try? dev?.execute(.capabilities)).flatMap { $0.ok ? Capabilities(raw: $0.reply).uniqueID : nil }
+    // `dev` must hold the only reference, so that dropping it closes a dead disk's fd.
+    // `known` is the capabilities just read from `dev`, for the next sample only.
+    var (dev, _, known): (Device?, Candidate?, Capabilities?) = try pickDevice(device, anyProtocol: anyProtocol, verbose: verbose)
+    if known == nil { known = (try? dev?.execute(.capabilities)).flatMap { $0.ok ? Capabilities(raw: $0.reply) : nil } }
+    var expectedID = known?.uniqueID
     let addresses = raid1WatchFields.flatMap(\.addresses)
     let clock = DateFormatter(); clock.dateFormat = "HH:mm:ss"
     print("watch-ram: read-only (GetRegister 0x50, RAM below 0xE000), every \(interval) s. Ctrl-C to stop.")
@@ -208,17 +210,14 @@ func cmdWatchRAM(device: String?, interval: Double, count: Int?, dumpPorts: Bool
         fflush(stdout)
     }
 
-    func rediscover(id: String) -> Device? {
+    func rediscover(id: String) -> (Device, Capabilities?)? {
         if simulate {
             guard !sharedSimulator.detached else { return nil }
             let reopened = Device(simulator: sharedSimulator)
             reopened.verbose = verbose
-            return reopened
+            return (reopened, nil)
         }
-        guard let found = discover(anyProtocol: anyProtocol, verbose: verbose).first(where: { $0.caps?.uniqueID == id }),
-              let reopened = try? Device(path: found.candidate.rawPath) else { return nil }
-        reopened.verbose = verbose
-        return reopened
+        return discover(anyProtocol: anyProtocol, verbose: verbose).first { $0.caps?.uniqueID == id }.map { ($0.device, $0.caps) }
     }
 
     var last: [String: String] = [:]
@@ -227,8 +226,9 @@ func cmdWatchRAM(device: String?, interval: Double, count: Int?, dumpPorts: Bool
         n += 1
         let now = clock.string(from: Date())
         if dev == nil, let id = expectedID {
-            if let reopened = rediscover(id: id) {
+            if let (reopened, caps) = rediscover(id: id) {
                 dev = reopened
+                known = caps
                 print("\(now) reconnected (\(reopened.path))")
             } else {
                 fflush(stdout)
@@ -238,7 +238,8 @@ func cmdWatchRAM(device: String?, interval: Double, count: Int?, dumpPorts: Bool
         }
         if let active = dev {
             do {
-                let (caps, raid, disks) = try fetchAll(active)
+                defer { known = nil }
+                let (caps, raid, disks) = try fetchAll(active, known: known)
                 if expectedID == nil { expectedID = caps.uniqueID }
                 let ram = try readRAM(dev: active, addresses: addresses)
                 var fields: [(String, String)] = [("volume", raid.volume(0).state.text)]
@@ -270,8 +271,8 @@ func cmdWatchRAM(device: String?, interval: Double, count: Int?, dumpPorts: Bool
 func cmdFirmwareDump(file: String?, device: String?, size: UInt32, anyProtocol: Bool, verbose: Bool) throws {
     try requireRoot()
     guard size > 0, size % 128 == 0, size <= 0x80_0000 else { throw ToolError("--size must be a multiple of 0x80, at most 0x800000") }
-    let (dev, _) = try pickDevice(device, anyProtocol: anyProtocol, verbose: verbose)
-    let (caps, _, _) = try fetchAll(dev)
+    let (dev, _, known) = try pickDevice(device, anyProtocol: anyProtocol, verbose: verbose)
+    let (caps, _, _) = try fetchAll(dev, known: known)
     let path = file ?? "G-RAID-firmware-\(caps.firmware)-\(caps.uniqueID).bin"
     guard !FileManager.default.fileExists(atPath: path) else { throw ToolError("\(path) already exists; pick another name") }
     print("Controller: chip \(hex(caps.raw[0])), firmware \(caps.firmware), current image \(caps.raw[28]), dual image \(caps.raw[29])")
