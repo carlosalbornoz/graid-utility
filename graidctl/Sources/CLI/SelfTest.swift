@@ -850,6 +850,34 @@ func selfTest() -> Bool {
         check("log: a file that can't be written reports it", !EventLog(url: dir.appendingPathComponent("missing/events.jsonl")).append([event(1)]))
         let csv = EventLog.csv([event(1)])
         check("log: CSV quotes text", csv.hasPrefix("date,device,category,severity,event,detail\n") && csv.contains("\"a \"\"quoted\"\", detail\""))
+        // Bytes that aren't UTF-8 cost only their own line.
+        func write(_ data: Data) { try? data.write(to: log.url) }
+        func bytes() -> Data { (try? Data(contentsOf: log.url)) ?? Data() }
+        let bad = Data("{\"title\":\"".utf8) + Data([0xFF, 0xFE]) + Data("\"}\n".utf8)
+        log.clear()
+        log.append((1...3).map(event))
+        let three = bytes()
+        write(bad + three + bad)
+        check("log: a line that isn't UTF-8 is skipped, the rest load", log.load().map(\.title) == ["event 1", "event 2", "event 3"])
+        var flipped = three
+        if let at = flipped.range(of: Data("event 2".utf8)) { flipped[at.lowerBound] = 0xFF }
+        write(flipped)
+        check("log: one invalid byte loses only its event", log.load().map(\.title) == ["event 1", "event 3"])
+        // A write cut off by a full disk leaves half a line; the next event must not join it.
+        write(three.dropLast(20))
+        log.append([event(4)])
+        check("log: an event after a cut-off line starts its own line", log.load().map(\.title) == ["event 1", "event 2", "event 4"])
+        write(three.dropLast(1))
+        log.append([event(4)])
+        check("log: a last line missing only its line break is kept", log.load().map(\.title) == ["event 1", "event 2", "event 3", "event 4"])
+        // Trimming keeps unreadable lines that are as recent as the events it keeps.
+        log.clear()
+        log.append((1...6).map(event))
+        write(bad + bytes() + bad)
+        log.append((7...9).map(event))
+        check("log: trimming still returns the newest", log.load(limit: 4).map(\.title) == ["event 6", "event 7", "event 8", "event 9"])
+        check("log: trimming keeps a recent unreadable line and drops an old one",
+              log.load().count == 4 && bytes().split(separator: 0x0A).filter { Data($0) == bad.dropLast() }.count == 1)
         log.clear()
         check("log: clear removes the file", log.load().isEmpty && !FileManager.default.fileExists(atPath: log.url.path))
     }
