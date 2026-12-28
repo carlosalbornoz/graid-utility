@@ -111,11 +111,17 @@ func releaseSummary(_ notes: String?, limit: Int = 140) -> String? {
 }
 
 /// Fetches the release list. Throws a readable error for offline, rate limits and bad replies.
-func fetchReleases(timeout: TimeInterval = 15) async throws -> [ReleaseInfo] {
-    var req = URLRequest(url: releasesAPI, timeoutInterval: timeout)
+/// `timeout` is how long the server may stay silent; `limit` is how long the whole request may
+/// take, so a server that keeps sending a little at a time can't hold the check up.
+func fetchReleases(from url: URL = releasesAPI, timeout: TimeInterval = 15, limit: TimeInterval = 20) async throws -> [ReleaseInfo] {
+    let config = URLSessionConfiguration.default
+    config.timeoutIntervalForResource = limit
+    let session = URLSession(configuration: config)
+    defer { session.finishTasksAndInvalidate() }
+    var req = URLRequest(url: url, timeoutInterval: timeout)
     req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
     req.setValue("G-RAID-Utility", forHTTPHeaderField: "User-Agent")
-    let (data, response) = try await URLSession.shared.data(for: req)
+    let (data, response) = try await session.data(for: req)
     let code = (response as? HTTPURLResponse)?.statusCode ?? 0
     switch code {
     case 200: return try decodeReleases(data)

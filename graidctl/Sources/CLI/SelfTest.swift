@@ -832,6 +832,51 @@ func selfTest() -> Bool {
                                  candidates: [(id: "aaa", bsdNames: ["disk7"])], minDiskCount: 1) == ["disk7"])
     }
 
+    // --- Update check against a local server ---
+    do {
+        /// Runs fetchReleases against a server on this Mac that answers one request with `reply`,
+        /// then, if `trickle`, one more space every 0.1 s until the other side hangs up.
+        func fetch(_ reply: String, trickle: Bool, limit: TimeInterval) -> (result: Result<[ReleaseInfo], Error>?, seconds: TimeInterval) {
+            let server = socket(AF_INET, SOCK_STREAM, 0)
+            defer { close(server) }
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")   // port 0: any free one
+            var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let ready = withUnsafeMutablePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(server, $0, size) == 0 && listen(server, 1) == 0 && getsockname(server, $0, &size) == 0
+                }
+            }
+            guard ready, let url = URL(string: "http://127.0.0.1:\(UInt16(bigEndian: addr.sin_port))/") else { return (nil, 0) }
+            Thread.detachNewThread {
+                let client = accept(server, nil, nil)
+                guard client >= 0 else { return }
+                defer { close(client) }
+                var on: Int32 = 1
+                setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+                var request = [UInt8](repeating: 0, count: 4096)
+                _ = recv(client, &request, request.count, 0)
+                _ = reply.withCString { send(client, $0, strlen($0), 0) }
+                while trickle, send(client, " ", 1, 0) == 1 { usleep(100_000) }
+            }
+            final class Box: @unchecked Sendable { var result: Result<[ReleaseInfo], Error>? }
+            let box = Box(), done = DispatchSemaphore(value: 0), started = Date()
+            Task.detached {
+                do { box.result = .success(try await fetchReleases(from: url, limit: limit)) } catch { box.result = .failure(error) }
+                done.signal()
+            }
+            guard done.wait(timeout: .now() + 6) == .success else { return (nil, Date().timeIntervalSince(started)) }
+            return (box.result, Date().timeIntervalSince(started))
+        }
+        let quick = fetch("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]", trickle: false, limit: 5)
+        check("updates: a normal reply is read", (try? quick.result?.get())?.isEmpty == true)
+        let slow = fetch("HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n", trickle: true, limit: 1)
+        var timedOut = false
+        if case .failure(let e)? = slow.result { timedOut = (e as? URLError)?.code == .timedOut }
+        check("updates: a server that trickles is given up on at the limit", timedOut && slow.seconds >= 0.9 && slow.seconds < 4)
+    }
+
     // --- Grouping refresh requests ---
     do {
         /// When refreshes run, for requests at these times with these delays.
