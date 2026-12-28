@@ -832,6 +832,68 @@ func selfTest() -> Bool {
                                  candidates: [(id: "aaa", bsdNames: ["disk7"])], minDiskCount: 1) == ["disk7"])
     }
 
+    // --- Update check against a local server ---
+    do {
+        /// Runs fetchReleases against a server on this Mac that answers one request with `reply`,
+        /// then, if `trickle`, one more space every 0.1 s until the other side hangs up.
+        func fetch(_ reply: String, trickle: Bool, limit: TimeInterval) -> (result: Result<[ReleaseInfo], Error>?, seconds: TimeInterval) {
+            let server = socket(AF_INET, SOCK_STREAM, 0)
+            defer { close(server) }
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")   // port 0: any free one
+            var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let ready = withUnsafeMutablePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(server, $0, size) == 0 && listen(server, 1) == 0 && getsockname(server, $0, &size) == 0
+                }
+            }
+            guard ready, let url = URL(string: "http://127.0.0.1:\(UInt16(bigEndian: addr.sin_port))/") else { return (nil, 0) }
+            Thread.detachNewThread {
+                let client = accept(server, nil, nil)
+                guard client >= 0 else { return }
+                defer { close(client) }
+                var on: Int32 = 1
+                setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+                var request = [UInt8](repeating: 0, count: 4096)
+                _ = recv(client, &request, request.count, 0)
+                _ = reply.withCString { send(client, $0, strlen($0), 0) }
+                while trickle, send(client, " ", 1, 0) == 1 { usleep(100_000) }
+            }
+            final class Box: @unchecked Sendable { var result: Result<[ReleaseInfo], Error>? }
+            let box = Box(), done = DispatchSemaphore(value: 0), started = Date()
+            Task.detached {
+                do { box.result = .success(try await fetchReleases(from: url, limit: limit)) } catch { box.result = .failure(error) }
+                done.signal()
+            }
+            guard done.wait(timeout: .now() + 6) == .success else { return (nil, Date().timeIntervalSince(started)) }
+            return (box.result, Date().timeIntervalSince(started))
+        }
+        let quick = fetch("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]", trickle: false, limit: 5)
+        check("updates: a normal reply is read", (try? quick.result?.get())?.isEmpty == true)
+        let slow = fetch("HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n", trickle: true, limit: 1)
+        var timedOut = false
+        if case .failure(let e)? = slow.result { timedOut = (e as? URLError)?.code == .timedOut }
+        check("updates: a server that trickles is given up on at the limit", timedOut && slow.seconds >= 0.9 && slow.seconds < 4)
+    }
+
+    // --- Grouping refresh requests ---
+    do {
+        /// When refreshes run, for requests at these times with these delays.
+        func runs(_ requests: [(at: TimeInterval, delay: TimeInterval)]) -> [TimeInterval] {
+            var group = RefreshGroup(), due: TimeInterval?, out: [TimeInterval] = []
+            for r in requests {
+                if let d = due, d <= r.at { out.append(d); due = nil; group.finish() }
+                due = r.at + group.delay(r.delay, now: r.at)
+            }
+            return out + (due.map { [$0] } ?? [])
+        }
+        check("refresh: a burst gives one refresh, after it settles", runs([(0, 2), (0.5, 2), (1.5, 2)]) == [3.5])
+        check("refresh: separate bursts give one each", runs([(0, 2), (1, 2), (20, 2), (21, 2)]) == [3, 23])
+        check("refresh: events every second can't put it off for ever", runs((0...30).map { (TimeInterval($0), 2) }) == [10, 20, 30, 32])
+        check("refresh: a shorter delay is kept", runs([(0, 2), (1, 0.5)]) == [1.5] && runs([(5, 0.5)]) == [5.5])
+    }
+
     // --- Event log file ---
     do {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("graid-selftest-\(UUID().uuidString)")
@@ -850,6 +912,34 @@ func selfTest() -> Bool {
         check("log: a file that can't be written reports it", !EventLog(url: dir.appendingPathComponent("missing/events.jsonl")).append([event(1)]))
         let csv = EventLog.csv([event(1)])
         check("log: CSV quotes text", csv.hasPrefix("date,device,category,severity,event,detail\n") && csv.contains("\"a \"\"quoted\"\", detail\""))
+        // Bytes that aren't UTF-8 cost only their own line.
+        func write(_ data: Data) { try? data.write(to: log.url) }
+        func bytes() -> Data { (try? Data(contentsOf: log.url)) ?? Data() }
+        let bad = Data("{\"title\":\"".utf8) + Data([0xFF, 0xFE]) + Data("\"}\n".utf8)
+        log.clear()
+        log.append((1...3).map(event))
+        let three = bytes()
+        write(bad + three + bad)
+        check("log: a line that isn't UTF-8 is skipped, the rest load", log.load().map(\.title) == ["event 1", "event 2", "event 3"])
+        var flipped = three
+        if let at = flipped.range(of: Data("event 2".utf8)) { flipped[at.lowerBound] = 0xFF }
+        write(flipped)
+        check("log: one invalid byte loses only its event", log.load().map(\.title) == ["event 1", "event 3"])
+        // A write cut off by a full disk leaves half a line; the next event must not join it.
+        write(three.dropLast(20))
+        log.append([event(4)])
+        check("log: an event after a cut-off line starts its own line", log.load().map(\.title) == ["event 1", "event 2", "event 4"])
+        write(three.dropLast(1))
+        log.append([event(4)])
+        check("log: a last line missing only its line break is kept", log.load().map(\.title) == ["event 1", "event 2", "event 3", "event 4"])
+        // Trimming keeps unreadable lines that are as recent as the events it keeps.
+        log.clear()
+        log.append((1...6).map(event))
+        write(bad + bytes() + bad)
+        log.append((7...9).map(event))
+        check("log: trimming still returns the newest", log.load(limit: 4).map(\.title) == ["event 6", "event 7", "event 8", "event 9"])
+        check("log: trimming keeps a recent unreadable line and drops an old one",
+              log.load().count == 4 && bytes().split(separator: 0x0A).filter { Data($0) == bad.dropLast() }.count == 1)
         log.clear()
         check("log: clear removes the file", log.load().isEmpty && !FileManager.default.fileExists(atPath: log.url.path))
     }

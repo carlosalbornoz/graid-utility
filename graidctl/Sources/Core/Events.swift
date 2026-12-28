@@ -129,6 +129,24 @@ func resolveMissingUnits(_ missing: [String], diskNames: [String: [String]], eje
     return (gone, kept, glitch)
 }
 
+/// Groups refresh requests that come in bursts. Each request replaces the one before it, but the
+/// refresh never waits longer than `maxWait` after the first request of its group. Times are in
+/// seconds on any steady clock.
+struct RefreshGroup {
+    static let maxWait: TimeInterval = 10
+    private var first: TimeInterval?
+
+    /// How long to wait from `now`, given the delay the caller asked for.
+    mutating func delay(_ wanted: TimeInterval, now: TimeInterval) -> TimeInterval {
+        let start = first ?? now
+        first = start
+        return max(0, min(wanted, start + Self.maxWait - now))
+    }
+
+    /// The refresh ran: the next request starts a new group.
+    mutating func finish() { first = nil }
+}
+
 /// Append-only JSON-lines log in Application Support.
 final class EventLog {
     let url: URL
@@ -152,10 +170,12 @@ final class EventLog {
 
     /// Returns false when the events couldn't be written (a full disk, a folder that can't be
     /// written to). Uses the throwing file calls: the older ones raise an exception instead.
+    /// Starts a new line first if the last write was cut off, so the two don't run together.
     @discardableResult
     func append(_ events: [GRAIDEvent]) -> Bool {
         guard !events.isEmpty else { return true }
-        let data = Self.lines(events)
+        var data = Self.lines(events)
+        if endsMidLine { data.insert(0x0A, at: data.startIndex) }
         do {
             if let h = try? FileHandle(forWritingTo: url) {
                 defer { try? h.close() }
@@ -170,14 +190,30 @@ final class EventLog {
         }
     }
 
-    /// The newest `limit` events. When the file has grown to more than twice that, it is cut
-    /// back to those events, so it can't grow without end.
+    private var endsMidLine: Bool {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? h.close() }
+        guard let end = try? h.seekToEnd(), end > 0, (try? h.seek(toOffset: end - 1)) != nil,
+              let last = try? h.read(upToCount: 1) else { return false }
+        return last.first != 0x0A
+    }
+
+    /// The newest `limit` events, skipping lines that can't be read. When the file holds more
+    /// than twice that many events, everything before the oldest one returned is cut off, so it
+    /// can't grow without end. What stays is copied as it was, unreadable lines included.
     func load(limit: Int = 2000) -> [GRAIDEvent] {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-        let events = text.split(separator: "\n").compactMap { try? Self.decoder.decode(GRAIDEvent.self, from: Data($0.utf8)) }
-        let newest = Array(events.suffix(limit))
-        if events.count > 2 * limit { try? Self.lines(newest).write(to: url, options: .atomic) }
-        return newest
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        var events: [GRAIDEvent] = [], starts: [Data.Index] = []
+        for line in data.split(separator: 0x0A) {
+            guard let e = try? Self.decoder.decode(GRAIDEvent.self, from: Data(line)) else { continue }
+            events.append(e)
+            starts.append(line.startIndex)
+        }
+        if events.count > 2 * limit {
+            let cut = starts.suffix(limit).first ?? data.endIndex
+            try? Data(data[cut...]).write(to: url, options: .atomic)
+        }
+        return Array(events.suffix(limit))
     }
 
     func clear() { try? FileManager.default.removeItem(at: url) }
