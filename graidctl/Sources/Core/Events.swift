@@ -129,6 +129,24 @@ func resolveMissingUnits(_ missing: [String], diskNames: [String: [String]], eje
     return (gone, kept, glitch)
 }
 
+/// Groups refresh requests that come in bursts. Each request replaces the one before it, but the
+/// refresh never waits longer than `maxWait` after the first request of its group. Times are in
+/// seconds on any steady clock.
+struct RefreshGroup {
+    static let maxWait: TimeInterval = 10
+    private var first: TimeInterval?
+
+    /// How long to wait from `now`, given the delay the caller asked for.
+    mutating func delay(_ wanted: TimeInterval, now: TimeInterval) -> TimeInterval {
+        let start = first ?? now
+        first = start
+        return max(0, min(wanted, start + Self.maxWait - now))
+    }
+
+    /// The refresh ran: the next request starts a new group.
+    mutating func finish() { first = nil }
+}
+
 /// Append-only JSON-lines log in Application Support.
 final class EventLog {
     let url: URL

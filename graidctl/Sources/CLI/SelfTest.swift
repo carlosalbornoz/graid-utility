@@ -832,6 +832,23 @@ func selfTest() -> Bool {
                                  candidates: [(id: "aaa", bsdNames: ["disk7"])], minDiskCount: 1) == ["disk7"])
     }
 
+    // --- Grouping refresh requests ---
+    do {
+        /// When refreshes run, for requests at these times with these delays.
+        func runs(_ requests: [(at: TimeInterval, delay: TimeInterval)]) -> [TimeInterval] {
+            var group = RefreshGroup(), due: TimeInterval?, out: [TimeInterval] = []
+            for r in requests {
+                if let d = due, d <= r.at { out.append(d); due = nil; group.finish() }
+                due = r.at + group.delay(r.delay, now: r.at)
+            }
+            return out + (due.map { [$0] } ?? [])
+        }
+        check("refresh: a burst gives one refresh, after it settles", runs([(0, 2), (0.5, 2), (1.5, 2)]) == [3.5])
+        check("refresh: separate bursts give one each", runs([(0, 2), (1, 2), (20, 2), (21, 2)]) == [3, 23])
+        check("refresh: events every second can't put it off for ever", runs((0...30).map { (TimeInterval($0), 2) }) == [10, 20, 30, 32])
+        check("refresh: a shorter delay is kept", runs([(0, 2), (1, 0.5)]) == [1.5] && runs([(5, 0.5)]) == [5.5])
+    }
+
     // --- Event log file ---
     do {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("graid-selftest-\(UUID().uuidString)")

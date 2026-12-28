@@ -340,6 +340,7 @@ final class AppModel: ObservableObject {
 
     private var watcher: DiskWatcher?
     private var pendingRefresh: DispatchWorkItem?
+    private var refreshGroup = RefreshGroup()
     private var timer: Timer?
     /// Set in `start()`. The poll timer waits for this, so previews never scan real disks.
     private var started = false
@@ -443,12 +444,17 @@ final class AppModel: ObservableObject {
         recentEvents = []
     }
 
-    /// Disks appear and disappear in bursts (whole disk, then partitions); wait for it to settle.
+    /// Disks appear and disappear in bursts (whole disk, then partitions); wait for it to settle,
+    /// but not for ever: events that keep coming can't put the refresh off past `RefreshGroup.maxWait`.
     func scheduleRefresh(after delay: TimeInterval = 2) {
         pendingRefresh?.cancel()
-        let item = DispatchWorkItem { [weak self] in self?.refresh(quiet: true) }
+        let item = DispatchWorkItem { [weak self] in
+            self?.refreshGroup.finish()
+            self?.refresh(quiet: true)
+        }
         pendingRefresh = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        let wait = refreshGroup.delay(delay, now: ProcessInfo.processInfo.systemUptime)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: item)
     }
 
     private var scanning = false
